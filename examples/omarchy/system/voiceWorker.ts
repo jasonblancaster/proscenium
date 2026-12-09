@@ -5,7 +5,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { startVoiceDesktopServer } from "./voiceTools.js";
@@ -17,7 +17,8 @@ const workerBackend: WorkerBackend = process.env.OMARCHY_VOICE_WORKER_BACKEND ==
 const defaultWorkerModel =
   process.env.OMARCHY_VOICE_WORKER_MODEL ?? (workerBackend === "codex" ? "gpt-6-luna" : "gemini-4-carbon-medium");
 const workerFastMode = process.env.OMARCHY_VOICE_WORKER_FAST !== "0";
-const workerEffort = process.env.OMARCHY_VOICE_WORKER_EFFORT?.trim() || "";
+const rawEffort = process.env.OMARCHY_VOICE_WORKER_EFFORT?.trim() || "";
+const workerEffort = /^(low|medium|high|xhigh)$/.test(rawEffort) ? rawEffort : "";
 
 export type WorkerStatus = "running" | "done" | "error" | "cancelled";
 
@@ -49,6 +50,8 @@ export interface WorkerSnapshot {
 export interface WorkerCallbacks {
   onUpdate?: (snapshot: WorkerSnapshot) => void;
   onComplete?: (snapshot: WorkerSnapshot) => void;
+  visionAllowed?: () => boolean;
+  isLocked?: () => boolean;
 }
 
 function formatModelTag(model: string, fast: boolean): string {
@@ -57,10 +60,20 @@ function formatModelTag(model: string, fast: boolean): string {
   return fast && workerBackend === "codex" ? `${pretty} · Fast` : pretty;
 }
 
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveWorkerBinary(backend: WorkerBackend): string | null {
   for (const dir of (process.env.PATH ?? "").split(":")) {
     const candidate = dir ? join(dir, backend) : "";
-    if (candidate && existsSync(candidate)) return candidate;
+    if (candidate && isExecutableFile(candidate)) return candidate;
   }
   const fallbacks =
     backend === "codex"
@@ -71,7 +84,7 @@ function resolveWorkerBinary(backend: WorkerBackend): string | null {
         ]
       : ["/usr/bin/agy", "/usr/local/bin/agy"];
   for (const path of fallbacks) {
-    if (existsSync(path)) return path;
+    if (isExecutableFile(path)) return path;
   }
   return null;
 }
@@ -393,6 +406,8 @@ export class VoiceWorkerManager {
     }
     if (!this.ctl) {
       this.ctl = startVoiceDesktopServer({
+        visionAllowed: this.callbacks.visionAllowed,
+        isLocked: this.callbacks.isLocked,
         onToolCall: (callId, name, args, phase, result) => {
           const cur = this.latest;
           if (!cur || !cur.running) return;
@@ -429,6 +444,9 @@ export class VoiceWorkerManager {
     if (this.closed) {
       return { ok: false, error: "Worker manager is stopped." };
     }
+    if (this.callbacks.isLocked?.()) {
+      return { ok: false, error: "Session is locked; background agent tasks are disabled." };
+    }
     const binPath = resolveWorkerBinary(workerBackend);
     if (!binPath) {
       return { ok: false, error: `${workerBackend} CLI is not installed on PATH.` };
@@ -457,10 +475,12 @@ export class VoiceWorkerManager {
       this.proc = null;
       terminateChild(prevChild);
       this.conversationId = null;
-      console.log("[voice] worker: replacing task", replacedTaskId, "with:", goal.slice(0, 80));
+      if (process.env.OMARCHY_VOICE_DEBUG === "1") {
+        console.log("[voice] worker: replacing task", replacedTaskId, "with:", goal.slice(0, 80));
+      }
     }
 
-    if (opts.newSession) this.conversationId = null;
+    if (opts.newSession !== false) this.conversationId = null;
     this.pendingBridgeSteps.clear();
     const sockPath = this.ensureSocket();
     const id = ++this.taskSeq;
@@ -717,7 +737,8 @@ export class VoiceWorkerManager {
               "--json",
               "-m",
               defaultWorkerModel,
-              "--dangerously-bypass-approvals-and-sandbox",
+              "--sandbox",
+              "workspace-write",
               "--skip-git-repo-check",
             ]
           : [
@@ -725,7 +746,8 @@ export class VoiceWorkerManager {
               "--json",
               "-m",
               defaultWorkerModel,
-              "--dangerously-bypass-approvals-and-sandbox",
+              "--sandbox",
+              "workspace-write",
               "--skip-git-repo-check",
             ];
         if (workerFastMode) {
@@ -743,7 +765,6 @@ export class VoiceWorkerManager {
         args = [
           "--model",
           defaultWorkerModel,
-          "--dangerously-skip-permissions",
           "--disable-slash-commands",
           "--output-format",
           "stream-json",
@@ -754,9 +775,12 @@ export class VoiceWorkerManager {
         args.push(`--print=${prompt}`);
       }
 
+      const workerEnv: NodeJS.ProcessEnv = { ...process.env, OMARCHY_VOICE_WORKER_SOCK: sockPath };
+      delete workerEnv.GEMINI_API_KEY;
+      delete workerEnv.GOOGLE_API_KEY;
       const child = spawn(binPath, args, {
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, OMARCHY_VOICE_WORKER_SOCK: sockPath },
+        env: workerEnv,
       });
       this.proc = child;
       child.stdout?.on("error", () => {});

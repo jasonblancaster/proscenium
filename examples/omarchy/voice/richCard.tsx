@@ -39,14 +39,24 @@ const defaultTheme: RichCardTheme = {
 
 const sanitizeConfig = {
   USE_PROFILES: { html: true, svg: true, mathMl: true },
-  ADD_ATTR: ["target", "style", "aria-hidden", "focusable", "viewBox", "xmlns", "data-kind"],
+  FORBID_TAGS: ["img", "audio", "video", "source", "iframe", "object", "embed", "form", "style", "script", "link", "meta", "base"],
+  FORBID_ATTR: ["style", "target", "src", "srcset", "xlink:href"],
+  ADD_ATTR: ["aria-hidden", "focusable", "viewBox", "xmlns", "data-kind"],
 };
 
 const mermaidSanitizeConfig = {
-  ...sanitizeConfig,
-  ADD_TAGS: ["foreignobject", "style"],
-  HTML_INTEGRATION_POINTS: { foreignobject: true },
+  USE_PROFILES: { svg: true, svgFilters: true },
+  FORBID_TAGS: ["script", "style", "foreignobject", "iframe", "object", "embed", "image"],
+  FORBID_ATTR: ["href", "xlink:href", "style"],
+  ADD_ATTR: ["aria-hidden", "focusable", "viewBox", "xmlns"],
 };
+
+function safeCssColor(value: string, fallback: string): string {
+  const trimmed = value.trim();
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed)) return trimmed;
+  if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i.test(trimmed)) return trimmed;
+  return fallback;
+}
 
 function sanitize(html: string): string {
   return String(DOMPurify.sanitize(html, sanitizeConfig));
@@ -365,7 +375,8 @@ export function renderCardHtml(card: VoiceUiCard): string {
     return sanitize(`<pre class="vc-code"><code data-lang="${lang}">${escapeHtml(card.content)}</code></pre>`);
   }
   if (card.kind === "html") {
-    return sanitize(card.content);
+    // Strip vc-mermaid class so raw HTML cards cannot trigger second-pass Mermaid rendering.
+    return sanitize(card.content).replace(/\bvc-mermaid\b/g, "vc-html-block");
   }
   return sanitize(marked.parse(normalizeMarkdownLatex(card.content), { async: false }));
 }
@@ -541,15 +552,15 @@ export default function RichCardPage({ cards = [], theme }: RichCardPageProps) {
 
   const rootCss = useMemo(
     () => `:root {
-  color-scheme: ${palette.mode};
-  --vc-text: ${palette.text};
-  --vc-bright: ${palette.bright};
-  --vc-dim: ${palette.dim};
-  --vc-faint: ${palette.faint};
-  --vc-accent: ${palette.accent};
-  --vc-border: ${palette.border};
-  --vc-surface: ${palette.surface};
-  --vc-code-bg: ${palette.codeBg};
+  color-scheme: ${palette.mode === "light" ? "light" : "dark"};
+  --vc-text: ${safeCssColor(palette.text, defaultPalette.text)};
+  --vc-bright: ${safeCssColor(palette.bright, defaultPalette.bright)};
+  --vc-dim: ${safeCssColor(palette.dim, defaultPalette.dim)};
+  --vc-faint: ${safeCssColor(palette.faint, defaultPalette.faint)};
+  --vc-accent: ${safeCssColor(palette.accent, defaultPalette.accent)};
+  --vc-border: ${safeCssColor(palette.border, defaultPalette.border)};
+  --vc-surface: ${safeCssColor(palette.surface, defaultPalette.surface)};
+  --vc-code-bg: ${safeCssColor(palette.codeBg, defaultPalette.codeBg)};
   --vc-font: ${JSON.stringify(palette.font)};
 }`,
     [palette],

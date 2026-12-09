@@ -2,10 +2,12 @@
  * Voice Assistant state store and Gemini Live API bidirectional WebSocket client.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { useSyncExternalStore } from "react";
+import { isSessionLocked } from "../Lock.js";
 import { createProcessStore } from "./store.js";
 import {
   MicStream,
@@ -142,11 +144,14 @@ export function loadGeminiApiKey(): string | null {
 export function saveGeminiApiKey(key: string): void {
   const clean = key.trim();
   mkdirSync(configDir, { recursive: true, mode: 0o700 });
-  writeFileSync(keyFile, clean + "\n", { mode: 0o600 });
+  const tmp = join(configDir, `.gemini-key.${randomBytes(6).toString("hex")}.tmp`);
   try {
-    chmodSync(keyFile, 0o600);
-  } catch {
-    // ignore
+    writeFileSync(tmp, clean + "\n", { mode: 0o600, flag: "wx" });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, keyFile);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
   }
   voiceStore.update({ hasKey: clean.length > 0, editingKey: false });
   if (clean && voiceStore.get().open) {
@@ -519,6 +524,10 @@ export function startVoiceDemo(): void {
 }
 
 function connectGeminiLive(): void {
+  if (isSessionLocked()) {
+    closeVoice();
+    return;
+  }
   const apiKey = loadGeminiApiKey();
   if (!apiKey) {
     stopStreams();
@@ -578,6 +587,8 @@ function connectGeminiLive(): void {
   const ensureWorker = (): VoiceWorkerManager => {
     if (!runtime.worker) {
       runtime.worker = new VoiceWorkerManager({
+        visionAllowed: () => voiceStore.get().visionLive,
+        isLocked: () => isSessionLocked(),
         onUpdate: (snap: WorkerSnapshot) => {
           if (gen !== runtime.sessionGen) return;
           stopWorkerDismissTimer();
@@ -820,7 +831,9 @@ function connectGeminiLive(): void {
             if (!runtime.awaitingNewUserTurn) {
               const userText = voiceStore.get().userTranscript.trim();
               if (userText && userText !== runtime.lastUserLogged) {
-                console.log("[voice] user:", userText.slice(0, 140));
+                if (process.env.OMARCHY_VOICE_DEBUG === "1") {
+                  console.log("[voice] user:", userText.slice(0, 140));
+                }
                 runtime.lastUserLogged = userText;
               }
             }
@@ -836,7 +849,7 @@ function connectGeminiLive(): void {
 
       if (sc.turnComplete) {
         const spoken = (runtime.turnOutputText ?? "").trim();
-        if (spoken) {
+        if (spoken && process.env.OMARCHY_VOICE_DEBUG === "1") {
           console.log("[voice] assistant:", spoken.slice(0, 140));
         }
         runtime.turnOutputText = "";
@@ -886,6 +899,8 @@ function connectGeminiLive(): void {
         try {
           const result = await executeVoiceTool(name, args, {
             sendVisualFrame: sendVideoFrame,
+            visionAllowed: voiceStore.get().visionLive,
+            isLocked: () => isSessionLocked(),
             startWorkerTask: (goal, opts) => ensureWorker().startTask(goal, opts),
             getWorkerStatus: () => (runtime.worker ? runtime.worker.getStatus() : { ok: true, running: false, status: "idle" }),
             cancelWorkerTask: () => (runtime.worker ? runtime.worker.cancelTask() : { ok: true, cancelledTaskId: null }),
@@ -932,7 +947,9 @@ function connectGeminiLive(): void {
 
   ws.addEventListener("error", (ev) => {
     if (gen !== runtime.sessionGen) return;
-    console.error("[voice] ws error:", (ev as { message?: string }).message ?? "Connection error to Gemini Live API");
+    const rawMsg = (ev as { message?: string }).message ?? "Connection error to Gemini Live API";
+    const safeMsg = rawMsg.replace(/([?&]key=)[^&\s]+/gi, "$1[REDACTED]");
+    console.error("[voice] ws error:", safeMsg);
     const cur = voiceStore.get();
     if (cur.open && cur.phase !== "closed") {
       voiceStore.update({ phase: "error", error: "Connection error to Gemini Live API" });
@@ -989,6 +1006,7 @@ function startVisionLoop(): void {
 
 /** Opens Voice Assistant Mode (connects to Gemini Live if configured, otherwise shows setup card). */
 export function openVoice(): void {
+  if (isSessionLocked()) return;
   const cur = voiceStore.get();
   if (cur.open && cur.phase !== "closed" && cur.phase !== "error") return;
   if (loadGeminiApiKey()) {

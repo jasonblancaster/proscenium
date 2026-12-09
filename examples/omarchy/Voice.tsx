@@ -112,13 +112,21 @@ function readClipboardText(): Promise<string> {
   return new Promise((resolve) => {
     const child = spawn("wl-paste", ["--no-newline"], { stdio: ["ignore", "pipe", "ignore"], timeout: 2500 });
     const out: Buffer[] = [];
+    let total = 0;
+    const cap = 1024;
     let settled = false;
     const done = (text: string) => {
       if (settled) return;
       settled = true;
       resolve(text);
     };
-    child.stdout?.on("data", (c: Buffer) => out.push(c));
+    child.stdout?.on("data", (c: Buffer) => {
+      if (total < cap) {
+        out.push(c.subarray(0, cap - total));
+        total += c.length;
+        if (total >= cap) child.kill();
+      }
+    });
     child.on("error", () => done(""));
     child.on("close", () => done(Buffer.concat(out).toString("utf8").trim()));
   });

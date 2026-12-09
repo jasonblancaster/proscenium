@@ -5,11 +5,12 @@
  */
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, readlinkSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readlinkSync, rmSync, unlinkSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { close, copyData, encodePng, focus, launch, screenshot, type OutputInfo } from "proscenium";
 import type { MetaContextValue } from "../../meta/MetaProvider.js";
 import type { Canvas } from "../Canvas.js";
@@ -84,7 +85,20 @@ function driveBinary(): string {
   return "proscenium-drive";
 }
 
+const MAX_DRIVE_LINE = 3500;
+const KEYSYM_RE = /^[A-Za-z0-9_]{1,64}$/;
+const BLOCKED_LAUNCH_BINS = new Set([
+  "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+  "python", "python3", "node", "perl", "ruby", "php", "lua", "awk",
+  "env", "sudo", "pkexec", "su", "doas", "eval", "exec", "xargs",
+]);
+
 function drive(lines: string[]): Promise<void> {
+  for (const line of lines) {
+    if (/[\r\n\0]/.test(line) || line.length > MAX_DRIVE_LINE) {
+      return Promise.reject(new Error("Invalid proscenium-drive command line."));
+    }
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(driveBinary(), [], { stdio: ["pipe", "ignore", "pipe"], timeout: 15000 });
     let stderr = "";
@@ -143,14 +157,21 @@ const modifiers: Record<string, string> = {
 };
 
 function normalizeChord(keys: string): string {
+  if (/[\r\n\0]/.test(keys)) throw new Error("Key sequence cannot contain newlines or NUL bytes.");
   const parts = keys
     .split("+")
     .map((p) => p.trim())
     .filter(Boolean);
   if (parts.length === 0) throw new Error("Empty key sequence.");
   const rawKey = parts.pop()!;
-  const sym = keysyms[rawKey.toLowerCase()] ?? rawKey;
-  const mods = parts.map((m) => modifiers[m.toLowerCase()] ?? m.toLowerCase());
+  const sym = Object.hasOwn(keysyms, rawKey.toLowerCase()) ? keysyms[rawKey.toLowerCase()]! : rawKey;
+  if (!KEYSYM_RE.test(sym)) throw new Error(`Invalid key name: ${JSON.stringify(rawKey)}`);
+  const mods: string[] = [];
+  for (const m of parts) {
+    const mod = Object.hasOwn(modifiers, m.toLowerCase()) ? modifiers[m.toLowerCase()] : undefined;
+    if (!mod) throw new Error(`Invalid modifier: ${JSON.stringify(m)}`);
+    mods.push(mod);
+  }
   return mods.length > 0 ? `chord ${[...mods, sym].join("+")}` : `key ${sym}`;
 }
 
@@ -254,17 +275,23 @@ export async function captureScreenFrame(): Promise<CapturedFrame> {
   };
 }
 
-const defaultWorkerPngPath = join(tmpdir(), `omarchy-voice-worker-${process.pid}.png`);
+let privateVoiceDir: string | null = null;
+function voiceRuntimeDir(): string {
+  if (privateVoiceDir && existsSync(privateVoiceDir)) return privateVoiceDir;
+  const base = process.env.XDG_RUNTIME_DIR || tmpdir();
+  privateVoiceDir = mkdtempSync(join(base, "omarchy-voice-"));
+  try { chmodSync(privateVoiceDir, 0o700); } catch {}
+  return privateVoiceDir;
+}
 
-/** Captures the active output to a PNG file on disk (for worker vision via view_file). */
-async function captureScreenPngFile(destPath?: string): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
+/** Captures the active output to a private 0600 PNG file on disk (for worker vision). */
+async function captureScreenPngFile(): Promise<{ path: string; logicalWidth: number; logicalHeight: number }> {
   const { session } = desk();
   const shot = await screenshot({ output: session.output.name });
   const gridded = overlayCoordGrid(shot.pixels, shot.width, shot.height);
   const png = await encodePng({ ...shot, pixels: gridded });
-  const custom = destPath && destPath.trim() !== "" ? destPath.trim() : "";
-  const path = custom || defaultWorkerPngPath;
-  await writeFile(path, png, custom ? undefined : { mode: 0o600 });
+  const path = join(voiceRuntimeDir(), `screen-${randomBytes(6).toString("hex")}.png`);
+  await writeFile(path, png, { mode: 0o600, flag: "wx" });
   return { path, logicalWidth: session.output.width, logicalHeight: session.output.height };
 }
 
@@ -475,18 +502,22 @@ export const voiceToolDeclarations = [
       },
     },
   },
-  {
-    name: "run_shell",
-    description: "Execute a bash command and return stdout/stderr (great for file operations, system inspection, git, scripts).",
-    parameters: {
-      type: "OBJECT",
-      properties: {
-        command: { type: "STRING", description: "Bash command to execute" },
-        timeout_ms: { type: "NUMBER", description: "Optional timeout in ms (default 25000, max 60000)" },
-      },
-      required: ["command"],
-    },
-  },
+  ...(process.env.OMARCHY_VOICE_ALLOW_SHELL === "1"
+    ? [
+        {
+          name: "run_shell",
+          description: "Execute a bash command and return stdout/stderr (enabled via OMARCHY_VOICE_ALLOW_SHELL=1).",
+          parameters: {
+            type: "OBJECT",
+            properties: {
+              command: { type: "STRING", description: "Bash command to execute" },
+              timeout_ms: { type: "NUMBER", description: "Optional timeout in ms (default 25000, max 60000)" },
+            },
+            required: ["command"],
+          },
+        },
+      ]
+    : []),
   {
     name: "clipboard",
     description: "Read from or write text to the Wayland clipboard.",
@@ -559,6 +590,10 @@ export const voiceToolDeclarations = [
 
 export interface ToolExecContext {
   sendVisualFrame: (frame: CapturedFrame) => void;
+  /** Whether the user has enabled screen Vision sharing. */
+  visionAllowed?: boolean;
+  /** Whether the desktop session is currently locked. */
+  isLocked?: () => boolean;
   startWorkerTask?: (
     goal: string,
     opts?: { context?: string; newSession?: boolean; replace?: boolean },
@@ -568,9 +603,20 @@ export interface ToolExecContext {
   pushUi?: (input: VoiceUiPushInput) => { ok: boolean; count: number; id?: number };
 }
 
+function sanitizedChildEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.GEMINI_API_KEY;
+  delete env.GOOGLE_API_KEY;
+  return env;
+}
+
 function runBash(command: string, timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn("/bin/bash", ["-lc", command], { stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs });
+    const child = spawn("/bin/bash", ["-lc", command], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: timeoutMs,
+      env: sanitizedChildEnv(),
+    });
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -639,9 +685,15 @@ export async function executeVoiceTool(
   const d = desk();
   const { output } = d.session;
   const coordinateSpace = "normalized 0..1000 (x: 0 left..1000 right, y: 0 top..1000 bottom; matches screenshot grid)";
+  if (ctx.isLocked?.()) {
+    return { ok: false, error: "Session is locked; voice tools are disabled." };
+  }
 
   switch (name) {
     case "take_screenshot": {
+      if (!ctx.visionAllowed) {
+        return { ok: false, error: "Screen vision is turned off. Ask the user to enable Vision first." };
+      }
       d.onAction("Capturing screen");
       const frame = await captureScreenFrame();
       ctx.sendVisualFrame(frame);
@@ -655,9 +707,11 @@ export async function executeVoiceTool(
     }
 
     case "take_screenshot_file": {
+      if (!ctx.visionAllowed) {
+        return { ok: false, error: "Screen vision is turned off. Ask the user to enable Vision first." };
+      }
       d.onAction("Capturing screen");
-      const requested = typeof args.path === "string" ? args.path : undefined;
-      const saved = await captureScreenPngFile(requested);
+      const saved = await captureScreenPngFile();
       return {
         ok: true,
         path: saved.path,
@@ -718,9 +772,11 @@ export async function executeVoiceTool(
       const asciiOnly = /^[\x20-\x7e\r\n]*$/.test(text);
       if (asciiOnly) {
         const lines: string[] = [];
-        const parts = text.replaceAll("\r\n", "\n").split("\n");
+        const parts = text.replace(/\r\n?/g, "\n").split("\n");
         parts.forEach((part, idx) => {
-          if (part.length > 0) lines.push(`type ${part}`);
+          for (let i = 0; i < part.length; i += 2000) {
+            lines.push(`type ${part.slice(i, i + 2000)}`);
+          }
           if (idx < parts.length - 1) lines.push("key Return");
         });
         if (pressEnter) lines.push("key Return");
@@ -763,12 +819,14 @@ export async function executeVoiceTool(
         launch([bin]);
         return { ok: true, command: bin };
       }
-      if (/[|&;<>()$`"'\\]/.test(command)) {
-        d.onAction(`Launching ${command.split(/\s+/)[0]}`);
-        launch(["/bin/sh", "-lc", command]);
-        return { ok: true, command };
+      if (/[|&;<>()$`"'\\\r\n\0]/.test(command)) {
+        return { ok: false, error: "Shell metacharacters are not allowed in launch_app." };
       }
       const parts = command.split(/\s+/);
+      const binName = basename(parts[0]!).toLowerCase();
+      if (BLOCKED_LAUNCH_BINS.has(binName)) {
+        return { ok: false, error: `Refusing to launch shell or interpreter '${binName}' via launch_app.` };
+      }
       if (parts[0] === "google-chrome" && !commandAvailable("google-chrome")) {
         parts[0] = resolveBrowser("chrome");
       }
@@ -776,23 +834,28 @@ export async function executeVoiceTool(
         return { ok: false, error: `Executable '${parts[0]}' not found on PATH.` };
       }
       d.onAction(`Launching ${parts[0]}`);
-      launch(parts);
-      return { ok: true, command: parts.join(" ") };
+      launch([parts[0]!]);
+      return { ok: true, command: parts[0]! };
     }
 
     case "open_url": {
       let url = typeof args.url === "string" ? args.url.trim() : "";
       if (!url) return { ok: false, error: "URL is empty" };
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) url = `https://${url}`;
-      const bin = resolveBrowser(args.browser);
-      let label = url;
+      let parsedUrl: URL;
       try {
-        label = new URL(url).hostname.replace(/^www\./, "");
+        parsedUrl = new URL(url);
       } catch {
-        label = url.slice(0, 28);
+        return { ok: false, error: "Invalid URL." };
       }
+      if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+        return { ok: false, error: `Unsupported URL scheme: ${parsedUrl.protocol}` };
+      }
+      const safeUrl = parsedUrl.toString();
+      const bin = resolveBrowser(args.browser);
+      const label = parsedUrl.hostname.replace(/^www\./, "") || safeUrl.slice(0, 28);
       d.onAction(`Opening ${label}`);
-      launch([bin, url]);
+      launch([bin, "--", safeUrl]);
       for (const [winId, info] of d.meta.windows) {
         if (d.meta.present.has(winId) && /chrome|chromium|firefox|zen|brave/i.test(info.appId)) {
           d.meta.reveal(winId);
@@ -876,13 +939,17 @@ export async function executeVoiceTool(
       }
       if (args.lock === true) {
         changed.push("locked");
-        setTimeout(() => lockSession(), 150);
+        d.onCloseAssistant(0);
+        lockSession();
       }
       d.onAction(changed.length ? changed.join(" · ") : "System updated");
       return { ok: true, changed };
     }
 
     case "run_shell": {
+      if (process.env.OMARCHY_VOICE_ALLOW_SHELL !== "1") {
+        return { ok: false, error: "Direct shell execution from voice is disabled (set OMARCHY_VOICE_ALLOW_SHELL=1 to opt in)." };
+      }
       const command = typeof args.command === "string" ? args.command.trim() : "";
       if (!command) return { ok: false, error: "Command is empty" };
       const timeout = typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms) ? Math.min(60000, Math.max(500, args.timeout_ms)) : 25000;
@@ -898,6 +965,9 @@ export async function executeVoiceTool(
         d.onAction("Copied to clipboard");
         await copyData("text/plain", Buffer.from(text, "utf8"));
         return { ok: true, action: "write", bytes: text.length };
+      }
+      if (process.env.OMARCHY_VOICE_ALLOW_CLIPBOARD_READ !== "1") {
+        return { ok: false, error: "Reading the clipboard from voice is disabled by default (set OMARCHY_VOICE_ALLOW_CLIPBOARD_READ=1 to opt in)." };
       }
       d.onAction("Reading clipboard");
       const text = await readClipboard();
@@ -970,7 +1040,16 @@ export function voiceDeskOutputSync() {
   return useOutputVolume();
 }
 
+const WORKER_DESKTOP_TOOLS = new Set([
+  "take_screenshot_file", "mouse_click", "mouse_move", "mouse_drag", "mouse_scroll",
+  "type_text", "press_keys", "launch_app", "open_url", "manage_window", "switch_workspace",
+  "control_system", "push_ui",
+]);
+const MAX_DESKTOP_SOCKET_BUF = 64 * 1024;
+
 export interface VoiceDesktopServerOptions {
+  visionAllowed?: () => boolean;
+  isLocked?: () => boolean;
   onToolCall?: (
     callId: number,
     name: string,
@@ -983,13 +1062,13 @@ export interface VoiceDesktopServerOptions {
 const sockGlobal = globalThis as { omarchyVoiceSockSeq?: number; omarchyVoiceCallSeq?: number };
 
 /**
- * Starts a local 0600 Unix domain socket bridge allowing the background worker
- * (via voiceDesktop.mjs) to invoke `executeVoiceTool` asynchronously for desktop control.
+ * Starts a local 0600 Unix domain socket bridge inside a 0700 private directory
+ * allowing the background worker (via voiceDesktop.mjs) to invoke allowlisted desktop tools.
  */
 export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): { socketPath: string; stop: () => void } {
-  const dir = process.env.XDG_RUNTIME_DIR ?? tmpdir();
+  const dir = voiceRuntimeDir();
   const sockSeq = (sockGlobal.omarchyVoiceSockSeq = (sockGlobal.omarchyVoiceSockSeq ?? 0) + 1);
-  const socketPath = join(dir, `omarchy-voice-worker-${process.pid}-${Date.now()}-${sockSeq}.sock`);
+  const socketPath = join(dir, `worker-${process.pid}-${sockSeq}-${randomBytes(4).toString("hex")}.sock`);
   try {
     unlinkSync(socketPath);
   } catch {
@@ -1003,6 +1082,11 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
     let buf = "";
     conn.on("data", (chunk: Buffer) => {
       buf += chunk.toString("utf8");
+      if (buf.length > MAX_DESKTOP_SOCKET_BUF) {
+        buf = "";
+        conn.destroy();
+        return;
+      }
       let nl = buf.indexOf("\n");
       while (nl !== -1) {
         const line = buf.slice(0, nl).trim();
@@ -1024,13 +1108,20 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
               throw new Error("Missing desktop tool name");
             }
             toolName = req.name.trim();
+            if (!WORKER_DESKTOP_TOOLS.has(toolName)) {
+              throw new Error(`Tool '${toolName}' is not allowed over the worker desktop socket.`);
+            }
             toolArgs =
               req.args && typeof req.args === "object" && !Array.isArray(req.args)
                 ? (req.args as Record<string, unknown>)
                 : {};
             started = true;
             opts.onToolCall?.(callId, toolName, toolArgs, "start");
-            const res = await executeVoiceTool(toolName, toolArgs, { sendVisualFrame: () => {} });
+            const res = await executeVoiceTool(toolName, toolArgs, {
+              sendVisualFrame: () => {},
+              visionAllowed: opts.visionAllowed ? opts.visionAllowed() : false,
+              isLocked: opts.isLocked,
+            });
             opts.onToolCall?.(callId, toolName, toolArgs, "done", res);
             if (!conn.destroyed && conn.writable) {
               try {
@@ -1066,10 +1157,13 @@ export function startVoiceDesktopServer(opts: VoiceDesktopServerOptions = {}): {
     } catch {
       // ignore
     }
-    try {
-      unlinkSync(defaultWorkerPngPath);
-    } catch {
-      // ignore
+    if (privateVoiceDir) {
+      try {
+        rmSync(privateVoiceDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      privateVoiceDir = null;
     }
   };
 
