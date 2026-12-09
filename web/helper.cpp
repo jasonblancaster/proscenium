@@ -123,6 +123,14 @@ class Task final : public CefTask {
 static void post(std::function<void()> f) {
     CefPostTask(TID_UI, new Task(std::move(f)));
 }
+static bool is_local_origin(const std::string &url) {
+    return url.starts_with("proscenium://ui/");
+}
+static bool is_allowed_url(const std::string &url) {
+    return url.starts_with("https://") || url.starts_with("http://") || url == "about:blank" ||
+           is_local_origin(url);
+}
+
 class Message final : public CefV8Handler {
   public:
     bool Execute(const CefString &, CefRefPtr<CefV8Value>, const CefV8ValueList &args,
@@ -133,15 +141,24 @@ class Message final : public CefV8Handler {
         }
         auto name = args[0]->GetStringValue().ToString(),
              value = args[1]->GetStringValue().ToString();
-        if (name.size() > 79 || value.size() > 8191) {
+        if (name != "stage") {
+            error = "Unsupported Proscenium message channel";
+            return true;
+        }
+        if (value.size() > 8191) {
             error = "Proscenium message exceeds its bounded queue limits";
+            return true;
+        }
+        auto frame = CefV8Context::GetCurrentContext()->GetFrame();
+        if (!frame || !frame->IsMain() || !is_local_origin(frame->GetURL().ToString())) {
+            error = "Proscenium bridge is only available to local UI pages";
             return true;
         }
         auto message = CefProcessMessage::Create("proscenium-event");
         auto list = message->GetArgumentList();
-        list->SetString(0, name);
+        list->SetString(0, "stage");
         list->SetString(1, value);
-        CefV8Context::GetCurrentContext()->GetFrame()->SendProcessMessage(PID_BROWSER, message);
+        frame->SendProcessMessage(PID_BROWSER, message);
         return true;
     }
     IMPLEMENT_REFCOUNTING(Message);
@@ -174,17 +191,18 @@ class App final : public CefApp, public CefRenderProcessHandler {
     }
     void OnContextCreated(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
                           CefRefPtr<CefV8Context> context) override {
-        if (!frame->IsMain()) return;
-        context->GetGlobal()->SetValue("__prosceniumSend",
-                                       CefV8Value::CreateFunction("__prosceniumSend", new Message),
-                                       V8_PROPERTY_ATTRIBUTE_READONLY);
+        if (!frame->IsMain() || !is_local_origin(frame->GetURL().ToString())) return;
+        context->GetGlobal()->SetValue("__prosceniumInit",
+                                       CefV8Value::CreateFunction("__prosceniumInit", new Message),
+                                       V8_PROPERTY_ATTRIBUTE_NONE);
         CefRefPtr<CefV8Value> result;
         CefRefPtr<CefV8Exception> exception;
         // globalThis.proscenium and the "proscenium-message" event are the page API the
         // SDK's page runtime (sdk/src/page.ts) speaks.
         context->Eval(
+            "(()=>{const send=globalThis.__prosceniumInit;delete globalThis.__prosceniumInit;"
             "Object.defineProperty(globalThis,'proscenium',{value:Object.freeze({postMessage(name,"
-            "value){__prosceniumSend(String(name),(JSON.stringify(value)||'null'))}})})",
+            "value){if(String(name)==='stage')send('stage',(JSON.stringify(value)||'null'))}})})})()",
             frame->GetURL(), 0, result, exception);
     }
     IMPLEMENT_REFCOUNTING(App);
@@ -210,6 +228,10 @@ class Files final : public CefSchemeHandlerFactory {
         auto relative = file.lexically_relative(root);
         if (ec || relative.empty() || *relative.begin() == ".." || !fs::is_regular_file(file, ec))
             return nullptr;
+        for (const auto &part : relative) {
+            auto s = part.string();
+            if (!s.empty() && s[0] == '.') return nullptr;
+        }
         auto stream = CefStreamReader::CreateForFile(file.string());
         if (!stream) return nullptr;
         auto ext = file.extension().string();
@@ -235,7 +257,7 @@ class View final : public CefClient,
     int clicks = 0, last_button = 0, last_x = 0, last_y = 0;
     std::chrono::steady_clock::time_point last_click;
     std::map<int, std::pair<float, float>> active_touches;
-    bool visible = true, closing = false, loaded = false;
+    bool visible = true, closing = false, loaded = false, local_origin = false;
     std::vector<std::string> scripts;
     CefRect popup;
     std::vector<unsigned char> base, popup_pixels;
@@ -319,8 +341,8 @@ class View final : public CefClient,
         if (gpu.send(*slot, command_fd)) changed.sent = changed.frame;
         else refresh[layer] = true;
     }
-    View(int number, web_shared *memory, int w, int h, double ratio)
-        : id(number), width(w), height(h), scale(ratio), shared(memory) {}
+    View(int number, web_shared *memory, int w, int h, double ratio, bool local)
+        : id(number), width(w), height(h), scale(ratio), shared(memory), local_origin(local) {}
     ~View() override {
         gpu.clear(pools[0]);
         gpu.clear(pools[1]);
@@ -451,9 +473,10 @@ class View final : public CefClient,
             int x = std::clamp(rect.x, 0, w), y = std::clamp(rect.y, 0, h),
                 r = std::clamp(rect.x + rect.width, 0, w),
                 b = std::clamp(rect.y + rect.height, 0, h);
+            if (r <= x || b <= y) continue;
             for (int row = y; row < b; row++) {
                 size_t off = ((size_t)row * w + x) * 4;
-                memcpy(base.data() + off, (const unsigned char *)buffer + off, (r - x) * 4);
+                memcpy(base.data() + off, (const unsigned char *)buffer + off, (size_t)(r - x) * 4);
             }
             dirty.x = std::min(dirty.x, x);
             dirty.y = std::min(dirty.y, y);
@@ -525,6 +548,20 @@ class View final : public CefClient,
         emit("open-url", CefWriteJSON(value, JSON_WRITER_DEFAULT));
         return true;
     }
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+                        CefRefPtr<CefRequest> request, bool, bool) override {
+        auto url = request->GetURL().ToString();
+        if (!is_allowed_url(url)) return true;
+        if (frame->IsMain() && local_origin && !is_local_origin(url)) {
+            if (url.starts_with("https://") || url.starts_with("http://")) {
+                auto value = CefValue::Create();
+                value->SetString(url);
+                emit("open-url", CefWriteJSON(value, JSON_WRITER_DEFAULT));
+            }
+            return true;
+        }
+        return false;
+    }
     void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
         if (frame->IsMain()) loaded = false;
     }
@@ -532,8 +569,13 @@ class View final : public CefClient,
         if (frame->IsMain()) {
             loaded = true;
             update_metrics();
-            auto queued = std::move(scripts);
-            for (auto &code : queued) frame->ExecuteJavaScript(code, frame->GetURL(), 0);
+            auto url = frame->GetURL().ToString();
+            if (!local_origin || is_local_origin(url)) {
+                auto queued = std::move(scripts);
+                for (auto &code : queued) frame->ExecuteJavaScript(code, frame->GetURL(), 0);
+            } else {
+                scripts.clear();
+            }
             emit("load", std::to_string(status));
         }
     }
@@ -554,9 +596,12 @@ class View final : public CefClient,
     }
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefProcessId,
                                   const CefRefPtr<CefProcessMessage> message) override {
-        if (message->GetName() != "proscenium-event" || !frame->IsMain()) return false;
+        if (message->GetName() != "proscenium-event" || !frame->IsMain() || !local_origin ||
+            !is_local_origin(frame->GetURL().ToString()))
+            return false;
         auto args = message->GetArgumentList();
-        emit(args->GetString(0), args->GetString(1));
+        if (args->GetSize() < 2 || args->GetString(0).ToString() != "stage") return false;
+        emit("stage", args->GetString(1));
         return true;
     }
     void command(const Command &c) {
@@ -735,9 +780,18 @@ static void receive() {
             return;
         }
         int fd = -1;
-        for (auto *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
-            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
-                memcpy(&fd, CMSG_DATA(c), sizeof fd);
+        for (auto *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                int n = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                for (int i = 0; i < n; i++) {
+                    int received = -1;
+                    memcpy(&received, (int *)CMSG_DATA(c) + i, sizeof received);
+                    if (fd < 0) fd = received;
+                    else if (received >= 0) close(received);
+                }
+            }
+        }
         if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || count <= text_offset) {
             if (fd >= 0) close(fd);
             continue;
@@ -753,11 +807,20 @@ static void receive() {
                 close(fd);
                 if (s == MAP_FAILED) return;
                 s->accelerated = accelerated;
-                CefRefPtr<View> view = new View(cmd.id, s, cmd.a, cmd.b, cmd.scale);
-                views[cmd.id] = view;
                 std::string config(cmd.text);
                 auto split = config.find('\n');
+                if (split == std::string::npos) {
+                    munmap(s, WEB_MAP_SIZE);
+                    return;
+                }
                 std::string root = config.substr(0, split), url = config.substr(split + 1);
+                if (!is_allowed_url(url)) {
+                    munmap(s, WEB_MAP_SIZE);
+                    return;
+                }
+                bool local = !root.empty() || is_local_origin(url);
+                CefRefPtr<View> view = new View(cmd.id, s, cmd.a, cmd.b, cmd.scale, local);
+                views[cmd.id] = view;
                 CefRequestContextSettings context_settings;
                 auto context = CefRequestContext::CreateContext(context_settings, nullptr);
                 try {

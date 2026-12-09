@@ -76,13 +76,17 @@ static inline EGLImageKHR web_import(EGLDisplay display, const struct web_buffer
 }
 
 static inline void web_destroy_image(EGLDisplay display, EGLImageKHR image) {
-    if (image) ((PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR"))(display, image);
+    if (!image) return;
+    PFNEGLDESTROYIMAGEKHRPROC destroy =
+        (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
+    if (destroy) destroy(display, image);
 }
 
 /* Back the bound GL_TEXTURE_2D with IMAGE. */
 static inline void web_bind_image(EGLImageKHR image) {
-    ((PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES"))(
-        GL_TEXTURE_2D, image);
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind =
+        (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+    if (bind) bind(GL_TEXTURE_2D, image);
 }
 
 /* A fence descriptor signalled once the GL commands issued so far complete; -1 on failure. */
@@ -105,16 +109,23 @@ static inline int web_export_fence(void) {
 /* Make the GPU wait for fence FD, which this takes; nonzero on success. */
 static inline int web_wait_fence(int fd) {
     if (fd < 0) return 1;
+    PFNEGLCREATESYNCKHRPROC create = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+    PFNEGLWAITSYNCKHRPROC wait_sync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
+    PFNEGLDESTROYSYNCKHRPROC destroy =
+        (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+    if (!create || !wait_sync || !destroy) {
+        close(fd);
+        return 0;
+    }
     EGLDisplay d = eglGetCurrentDisplay();
     EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fd, EGL_NONE};
-    EGLSyncKHR sync = ((PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR"))(
-        d, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+    EGLSyncKHR sync = create(d, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
     if (!sync) {
         close(fd);
         return 0;
     }
     /* EGL owns FD after a successful import. */
-    EGLBoolean ok = ((PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR"))(d, sync, 0);
-    ((PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR"))(d, sync);
+    EGLBoolean ok = wait_sync(d, sync, 0);
+    destroy(d, sync);
     return ok;
 }

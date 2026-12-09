@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <cstdlib>
 #include <cstdio>
+#include <climits>
 #include <cmath>
 #include <drm_fourcc.h>
 bool WebGpu::current() {
@@ -32,6 +33,10 @@ bool WebGpu::initialize() {
         return false;
     }
     auto platform = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (!platform) {
+        error = "Missing eglGetPlatformDisplayEXT";
+        return false;
+    }
     display = platform(EGL_PLATFORM_GBM_KHR, gbm, nullptr);
     if (!eglInitialize(display, nullptr, nullptr)) {
         error = "Cannot initialize GBM EGL";
@@ -133,21 +138,33 @@ WebGpuSlot *WebGpu::take(std::vector<WebGpuSlot> &pool, int width, int height, i
         }
         s.buffer.id = id;
         s.buffer.layer = layer;
-        s.buffer.token = ++next_token;
+        next_token = next_token == INT_MAX ? 1 : next_token + 1;
+        s.buffer.token = next_token;
         s.buffer.width = width;
         s.buffer.height = height;
         s.buffer.planes = gbm_bo_get_plane_count(s.bo);
         s.buffer.format = gbm_bo_get_format(s.bo);
         s.buffer.modifier = gbm_bo_get_modifier(s.bo);
+        if (s.buffer.planes < 1 || s.buffer.planes > WEB_PLANES) {
+            gbm_bo_destroy(s.bo);
+            s = {};
+            error = "Unsupported DMA-BUF plane count";
+            return nullptr;
+        }
         int planes[WEB_PLANES];
+        bool fds_ok = true;
         for (int p = 0; p < s.buffer.planes; p++) {
             planes[p] = gbm_bo_get_fd_for_plane(s.bo, p);
+            if (planes[p] < 0) fds_ok = false;
             s.buffer.stride[p] = gbm_bo_get_stride_for_plane(s.bo, p);
             s.buffer.offset[p] = gbm_bo_get_offset(s.bo, p);
         }
-        s.image = web_import(display, &s.buffer, planes);
-        for (int p = 0; p < s.buffer.planes; p++) close(planes[p]);
+        s.image = fds_ok ? web_import(display, &s.buffer, planes) : EGL_NO_IMAGE_KHR;
+        for (int p = 0; p < s.buffer.planes; p++)
+            if (planes[p] >= 0) close(planes[p]);
         if (!s.image) {
+            gbm_bo_destroy(s.bo);
+            s = {};
             error = "Cannot import owned browser DMA-BUF";
             return nullptr;
         }
@@ -159,6 +176,11 @@ WebGpuSlot *WebGpu::take(std::vector<WebGpuSlot> &pool, int width, int height, i
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.texture,
                                0);
         if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1, &s.fbo);
+            glDeleteTextures(1, &s.texture);
+            web_destroy_image(display, s.image);
+            gbm_bo_destroy(s.bo);
+            s = {};
             error = "Owned DMA-BUF is not renderable";
             return nullptr;
         }
@@ -229,8 +251,18 @@ bool WebGpu::blit(const web_buffer &input, const int *fds, WebGpuSlot &s, const 
     return valid;
 }
 bool WebGpu::send(WebGpuSlot &s, int socket) {
+    if (s.buffer.planes < 1 || s.buffer.planes > WEB_PLANES) return false;
     int fds[WEB_PLANES];
-    for (int p = 0; p < s.buffer.planes; p++) fds[p] = gbm_bo_get_fd_for_plane(s.bo, p);
+    bool ok_fds = true;
+    for (int p = 0; p < s.buffer.planes; p++) {
+        fds[p] = gbm_bo_get_fd_for_plane(s.bo, p);
+        if (fds[p] < 0) ok_fds = false;
+    }
+    if (!ok_fds) {
+        for (int p = 0; p < s.buffer.planes; p++)
+            if (fds[p] >= 0) close(fds[p]);
+        return false;
+    }
     iovec io{&s.buffer, sizeof s.buffer};
     char control[CMSG_SPACE(sizeof fds)] = {};
     msghdr msg = {};
