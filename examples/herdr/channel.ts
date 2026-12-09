@@ -68,18 +68,30 @@ export function usePageChannel(handle: (action: string, args: Record<string, unk
       return true;
     }
     if (name === "request") {
-      const { id, action, args } = value as { id: number; action: string; args: Record<string, unknown> };
-      handler.current(action, args).then(
+      if (!value || typeof value !== "object" || Array.isArray(value)) return true;
+      const req = value as { id?: unknown; action?: unknown; args?: unknown };
+      if (typeof req.id !== "number" || !Number.isFinite(req.id) || typeof req.action !== "string") return true;
+      const args = req.args && typeof req.args === "object" && !Array.isArray(req.args)
+        ? (req.args as Record<string, unknown>)
+        : {};
+      if (queue.current.length >= 32) {
+        queue.current.shift();
+      }
+      const reqId = req.id;
+      handler.current(req.action, args).then(
         (answer) => ({ answer }),
         (error: Error) => ({ error: error.message }),
       ).then((result) => {
-        queue.current.push({ id, parts: encode(result), part: 0 });
+        if (queue.current.length >= 32) queue.current.shift();
+        queue.current.push({ id: reqId, parts: encode(result), part: 0 });
         pump();
       });
       return true;
     }
     if (name === "ack") {
-      const { id, part } = value as { id: number; part: number };
+      if (!value || typeof value !== "object" || Array.isArray(value)) return true;
+      const { id, part } = value as { id?: unknown; part?: unknown };
+      if (typeof id !== "number" || typeof part !== "number") return true;
       const current = sending.current;
       if (!current || current.id !== id || current.part !== part) return true;
       current.part++;

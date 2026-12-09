@@ -63,12 +63,36 @@ INSTALLED = pathlib.Path('/usr/share/omarchy/themes')
 
 
 def fetch(url):
+    if not url.startswith('https://'):
+        raise ValueError(f'Refusing non-HTTPS URL: {url}')
     request = urllib.request.Request(url, headers={'User-Agent': 'proscenium-fetch'})
     with urllib.request.urlopen(request, timeout=120) as response:
-        return response.read()
+        data = response.read(64 * 1024 * 1024 + 1)
+        if len(data) > 64 * 1024 * 1024:
+            raise ValueError(f'Response exceeded 64 MiB limit: {url}')
+        return data
+
+
+def safe_segment(value):
+    return (
+        bool(value)
+        and value not in ('.', '..')
+        and '/' not in value
+        and '\\' not in value
+        and '\x00' not in value
+        and not value.startswith('-')
+    )
+
+
+def ensure_within_assets(path):
+    resolved = path.resolve()
+    if not resolved.is_relative_to(assets.resolve()):
+        raise ValueError(f'Refusing to write outside assets directory: {path}')
+    return resolved
 
 
 def save(url, path):
+    path = ensure_within_assets(path)
     if path.exists() and path.stat().st_size > 0:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -78,8 +102,12 @@ def save(url, path):
 
 def picture(url, theme, name):
     """A theme's wallpaper NAME as backgrounds/THEME/NAME.jpg; as fetched, without Pillow to convert it."""
+    if not safe_segment(theme) or not safe_segment(name):
+        raise ValueError(f'Unsafe wallpaper path segment: {theme}/{name}')
     stem = pathlib.Path(name).stem
-    target = assets / 'backgrounds' / theme / f'{stem}.jpg'
+    if not safe_segment(stem):
+        raise ValueError(f'Unsafe wallpaper stem: {stem}')
+    target = ensure_within_assets(assets / 'backgrounds' / theme / f'{stem}.jpg')
     if target.exists():
         return
     try:
@@ -133,7 +161,7 @@ def main():
     pictures = {}
     for entry in sorted(tree['tree'], key=lambda entry: entry['path']):
         theme, _, name = entry['path'].partition('/')
-        if name and '/' not in name and name.lower().endswith(PICTURES):
+        if safe_segment(theme) and safe_segment(name) and name.lower().endswith(PICTURES):
             pictures.setdefault(theme, []).append(name)
     for theme, names in pictures.items():
         if (INSTALLED / theme / 'backgrounds').is_dir():

@@ -59,6 +59,8 @@ def main():
     pam.pam_start.argtypes = [c_char_p, c_char_p, POINTER(Conv), POINTER(c_void_p)]
     pam.pam_authenticate.restype = c_int
     pam.pam_authenticate.argtypes = [c_void_p, c_int]
+    pam.pam_acct_mgmt.restype = c_int
+    pam.pam_acct_mgmt.argtypes = [c_void_p, c_int]
     pam.pam_end.restype = c_int
     pam.pam_end.argtypes = [c_void_p, c_int]
 
@@ -91,6 +93,8 @@ def main():
     auth_status = PAM_CONV_ERR
     try:
         auth_status = pam.pam_authenticate(handle, 0)
+        if auth_status == PAM_SUCCESS:
+            auth_status = pam.pam_acct_mgmt(handle, 0)
     finally:
         pam.pam_end(handle, auth_status)
     return 0 if auth_status == PAM_SUCCESS else 1

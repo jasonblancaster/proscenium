@@ -6,6 +6,7 @@
 // and the console drags to resize them, and either can be folded away.
 
 import { useEffect, useState } from "react";
+import { realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import {
   Box,
@@ -238,10 +239,21 @@ const statusOrder = ["unknown", "idle", "working", "blocked", "done"];
  * files over the channel; `seq` moves with the pane's revision and its agent's
  * status, so the page looks again as the agent works and when it finishes.
  */
-/** PATH (relative to ROOT; "" for ROOT itself) as an absolute path, or null when it would leave the project. */
+/** PATH (relative to ROOT; "" for ROOT itself) as a canonical absolute path, or null when it (or a symlink) would leave the project. */
 function insideProject(root: string, path: string): string | null {
-  const target = resolve(root, path);
-  return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep) ? target : null;
+  if (path.includes("\0")) return null;
+  const resolvedRoot = resolve(root);
+  const target = resolve(resolvedRoot, path);
+  const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
+  if (target !== resolvedRoot && !target.startsWith(rootPrefix)) return null;
+  try {
+    const realRoot = realpathSync(resolvedRoot);
+    const realTarget = realpathSync(target);
+    const realPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+    return realTarget === realRoot || realTarget.startsWith(realPrefix) ? realTarget : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A jump to a place in a file, from the finder; `seq` tells one jump from the next. */
@@ -303,8 +315,11 @@ export function CodeViewer({ pane, root, box, shown, transition, path, jump, onO
         if (name === "external" && root) {
           const { path, reveal } = value as { path: string; reveal?: boolean };
           const target = insideProject(root, String(path));
-          // Show in folder opens the folder holding it; anything else opens itself.
-          if (target) launch(["xdg-open", reveal ? dirname(target) : target]);
+          // Show in folder opens the folder holding it, clamped inside the project root.
+          if (target) {
+            const folder = reveal ? insideProject(root, dirname(target)) ?? insideProject(root, "") : target;
+            if (folder) launch(["xdg-open", "--", folder]);
+          }
         }
         if (name === "copy" && root) {
           const target = insideProject(root, String(value));

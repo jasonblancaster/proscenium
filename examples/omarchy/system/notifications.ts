@@ -13,9 +13,9 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { useSyncExternalStore } from "react";
@@ -381,7 +381,10 @@ function decodeOnce(text: string): string {
       const code = parseInt(n, 16);
       return code > 0 && code < 0x110000 ? String.fromCodePoint(code) : whole;
     })
-    .replace(/&([a-z]+);/gi, (whole, name: string) => entities[name.toLowerCase()] ?? whole);
+    .replace(/&([a-z]+);/gi, (whole, name: string) => {
+      const key = name.toLowerCase();
+      return Object.hasOwn(entities, key) ? entities[key]! : whole;
+    });
 }
 
 const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -420,7 +423,7 @@ export function readBody(raw: string, link: string): { markup: string; plain: st
       plain += " ";
       continue;
     }
-    const style = name === "a" ? "a" : styles[name];
+    const style = name === "a" ? "a" : Object.hasOwn(styles, name) ? styles[name] : undefined;
     if (!style || selfClosing) continue;
     if (closing) {
       const index = open.lastIndexOf(style);
@@ -429,7 +432,8 @@ export function readBody(raw: string, link: string): { markup: string; plain: st
       while (open.length > index) out += closeTag(open.pop()!);
     } else {
       open.push(style);
-      out += style === "a" ? `<span underline="single"${link ? ` foreground="${link.slice(0, 7)}"` : ""}>` : `<${style}>`;
+      const safeLink = /^#[0-9a-fA-F]{6}$/.test(link.slice(0, 7)) ? link.slice(0, 7) : "";
+      out += style === "a" ? `<span underline="single"${safeLink ? ` foreground="${safeLink}"` : ""}>` : `<${style}>`;
     }
   }
   text(raw.slice(at));
@@ -559,7 +563,7 @@ const daemon = ((globalThis as { omarchyNotifyd?: Daemon }).omarchyNotifyd ??= {
   failures: 0,
   live: new Set(),
   nextId: 1,
-  images: join(process.env.XDG_RUNTIME_DIR || "/tmp", `omarchy-notifications-${process.pid}`),
+  images: mkdtempSync(join(process.env.XDG_RUNTIME_DIR || tmpdir(), "omarchy-notifications-")),
   said: new Set(),
   handle: () => undefined,
   hooked: false,

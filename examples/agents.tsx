@@ -5,6 +5,7 @@
 // multi-agent comparison tabs, draggable split divider, and Toast feedback.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { realpathSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
@@ -183,8 +184,19 @@ function clampDrawerShare(s: number): number {
 }
 
 function insideProject(root: string, rel: string): string | null {
-  const target = resolve(root, rel);
-  return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep) ? target : null;
+  if (rel.includes("\0")) return null;
+  const resolvedRoot = resolve(root);
+  const target = resolve(resolvedRoot, rel);
+  const prefix = resolvedRoot.endsWith(sep) ? resolvedRoot : resolvedRoot + sep;
+  if (target !== resolvedRoot && !target.startsWith(prefix)) return null;
+  try {
+    const realRoot = realpathSync(resolvedRoot);
+    const realTarget = realpathSync(target);
+    const realPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+    return realTarget === realRoot || realTarget.startsWith(realPrefix) ? realTarget : null;
+  } catch {
+    return null;
+  }
 }
 
 function herdrConsoleKey(window: WindowInfo): string | null {
@@ -3117,7 +3129,10 @@ function WorkbenchOutput({
                 } else if (name === "external" && activeRepoRoot) {
                   const { path, reveal } = value as { path: string; reveal?: boolean };
                   const target = insideProject(activeRepoRoot, String(path));
-                  if (target) launch(["xdg-open", reveal ? dirname(target) : target]);
+                  if (target) {
+                    const folder = reveal ? insideProject(activeRepoRoot, dirname(target)) ?? insideProject(activeRepoRoot, "") : target;
+                    if (folder) launch(["xdg-open", "--", folder]);
+                  }
                 } else if (name === "copy" && activeRepoRoot) {
                   const target = insideProject(activeRepoRoot, String(value));
                   if (target) {

@@ -24,6 +24,7 @@ import shutil
 import signal
 import struct
 import sys
+import tempfile
 import zlib
 
 import gi
@@ -73,7 +74,7 @@ def option(flag, default=None):
     return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else default
 
 
-images = option("--images") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-notifications")
+images = option("--images") or tempfile.mkdtemp(prefix="omarchy-notifications-", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
 next_id = max(1, int(option("--first-id", "1")))
 replace = "--replace" in args
 
@@ -137,7 +138,8 @@ def image_file(hint, notification):
         os.makedirs(images, mode=0o700, exist_ok=True)
         written += 1
         path = os.path.join(images, "%d-%d.png" % (notification, written))
-        with open(path, "wb") as out:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as out:
             out.write(encoded)
         return path
     except Exception:

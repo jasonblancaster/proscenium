@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -59,13 +60,29 @@ const captureStore = createProcessStore<CaptureState>("omarchyCaptureState", {
 });
 
 const runtime = ((globalThis as {
-  omarchyCaptureRuntime?: { recorder: Recording | null; serial: number; shotThumb: string | null; still: string | null };
+  omarchyCaptureRuntime?: { recorder: Recording | null; serial: number; shotThumb: string | null; still: string | null; tempDir: string | null };
 }).omarchyCaptureRuntime ??= {
   recorder: null,
   serial: 0,
   shotThumb: null,
   still: null,
+  tempDir: null,
 });
+
+function captureTempDir(): string {
+  if (!runtime.tempDir || !existsSync(runtime.tempDir)) {
+    const dir = mkdtempSync(join(process.env.XDG_RUNTIME_DIR || tmpdir(), "omarchy-capture-"));
+    runtime.tempDir = dir;
+    process.once("exit", () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    });
+  }
+  return runtime.tempDir;
+}
 
 export function useCapture(): CaptureState {
   return captureStore.useStore();
@@ -173,8 +190,8 @@ export async function snap(
     onThumb && {
       longest: thumbLongest,
       onThumb: (small) => {
-        const thumb = join(tmpdir(), `omarchy-screenshot-${process.pid}-${serial}.png`);
-        void writeFile(thumb, small).then(() => {
+        const thumb = join(captureTempDir(), `screenshot-${serial}-${randomBytes(4).toString("hex")}.png`);
+        void writeFile(thumb, small, { mode: 0o600, flag: "wx" }).then(() => {
           if (runtime.shotThumb) void rm(runtime.shotThumb, { force: true });
           runtime.shotThumb = thumb;
           onThumb(thumb, { path, width, height });
@@ -256,9 +273,9 @@ export async function stopRecording(session: SessionValue): Promise<void> {
       .then((file) => file.size)
       .catch(() => 0);
     const length = `${clock(clip.seconds)} · ${sizeOf(bytes)}`;
-    const thumb = join(tmpdir(), `omarchy-screencast-${process.pid}-${runtime.serial + 1}.png`);
+    const thumb = join(captureTempDir(), `screencast-${runtime.serial + 1}-${randomBytes(4).toString("hex")}.png`);
     const at = clip.seconds > 0.4 ? ["-ss", "0.2"] : [];
-    const framed = await call("ffmpeg", ["-v", "error", "-y", ...at, "-i", clip.path, "-frames:v", "1", thumb], 10);
+    const framed = await call("ffmpeg", ["-v", "error", "-n", ...at, "-i", clip.path, "-frames:v", "1", thumb], 10);
     if (runtime.still) void rm(runtime.still, { force: true });
     runtime.still = framed.ok ? thumb : null;
     if (framed.ok) show({ kind: "recording", path: clip.path, thumb, from: area ?? whole(session), detail: length });

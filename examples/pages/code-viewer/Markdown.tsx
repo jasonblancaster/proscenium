@@ -66,6 +66,25 @@ marked.use({
   },
 });
 
+const SAFE_MARKDOWN_CONFIG = {
+  FORBID_TAGS: ["script", "iframe", "object", "embed", "style", "form", "input", "textarea", "button"],
+  FORBID_ATTR: ["style"],
+};
+
+const SAFE_DIAGRAM_SVG_CONFIG = {
+  USE_PROFILES: { svg: true, svgFilters: true },
+  FORBID_TAGS: ["script", "foreignObject", "iframe", "object", "embed", "style", "a"],
+  FORBID_ATTR: ["onload", "onerror", "onclick", "onmouseover", "onfocus", "href", "xlink:href"],
+};
+
+function safeDecodeURI(value: string): string {
+  try {
+    return decodeURI(value);
+  } catch {
+    return value;
+  }
+}
+
 let mermaidReady: Promise<typeof import("mermaid").default> | null = null;
 function loadMermaid() {
   return mermaidReady ??= import("mermaid").then(({ default: mermaid }) => {
@@ -73,6 +92,8 @@ function loadMermaid() {
       startOnLoad: false,
       theme: "neutral",
       securityLevel: "strict",
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
       fontFamily: "Noto Sans, system-ui, sans-serif",
       themeVariables: { background: "#ffffff", primaryColor: "#ddf4ff", primaryBorderColor: "#0969da", lineColor: "#656d76" },
     });
@@ -90,9 +111,8 @@ async function drawDiagram(element: HTMLElement): Promise<void> {
   try {
     if (element.dataset.kind === "mermaid") {
       const mermaid = await loadMermaid();
-      const { svg, bindFunctions } = await mermaid.render(`mermaid-${++diagrams}`, source);
-      element.innerHTML = svg;
-      bindFunctions?.(element);
+      const { svg } = await mermaid.render(`mermaid-${++diagrams}`, source);
+      element.innerHTML = DOMPurify.sanitize(svg, SAFE_DIAGRAM_SVG_CONFIG);
     } else {
       const viz = await loadViz();
       const svg = viz.renderSVGElement(source, {
@@ -100,7 +120,7 @@ async function drawDiagram(element: HTMLElement): Promise<void> {
         nodeAttributes: { color: "#0969da", fontcolor: "#1f2328", fontname: "Noto Sans" },
         edgeAttributes: { color: "#656d76", fontcolor: "#59636e", fontname: "Noto Sans" },
       });
-      element.replaceChildren(svg);
+      element.innerHTML = DOMPurify.sanitize(svg.outerHTML, SAFE_DIAGRAM_SVG_CONFIG);
     }
     element.classList.add("drawn");
   } catch (error) {
@@ -147,7 +167,7 @@ export interface MarkdownProps {
 
 export function Markdown({ path, content, image, open }: MarkdownProps) {
   const host = useRef<HTMLDivElement>(null);
-  const html = useMemo(() => DOMPurify.sanitize(marked.parse(content, { async: false })), [content]);
+  const html = useMemo(() => DOMPurify.sanitize(marked.parse(content, { async: false }), SAFE_MARKDOWN_CONFIG), [content]);
 
   useEffect(() => {
     const root = host.current!;
@@ -156,7 +176,7 @@ export function Markdown({ path, content, image, open }: MarkdownProps) {
     for (const element of root.querySelectorAll<HTMLElement>("pre.md-code code")) void highlight(element);
     for (const img of root.querySelectorAll("img")) {
       const ref = img.getAttribute("src") ?? "";
-      const target = resolveRelative(path, decodeURI(ref.split(/[?#]/)[0]));
+      const target = resolveRelative(path, safeDecodeURI(ref.split(/[?#]/)[0]));
       if (target === null) continue;
       img.removeAttribute("src");
       void image(target).then((url) => { if (img.isConnected) img.src = url; }, () => img.classList.add("missing"));
@@ -177,10 +197,10 @@ export function Markdown({ path, content, image, open }: MarkdownProps) {
         if (!link || !href) return;
         event.preventDefault();
         if (href.startsWith("#")) {
-          host.current?.querySelector(`[id="${CSS.escape(decodeURIComponent(href.slice(1)))}"]`)?.scrollIntoView();
+          host.current?.querySelector(`[id="${CSS.escape(safeDecodeURI(href.slice(1)))}"]`)?.scrollIntoView();
           return;
         }
-        const target = resolveRelative(path, decodeURI(href.split("#")[0]));
+        const target = resolveRelative(path, safeDecodeURI(href.split("#")[0]));
         if (target) open(target);
       }}
     />

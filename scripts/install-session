@@ -104,6 +104,15 @@ if [ ! -f "$stage_path" ]; then
   exit 1
 fi
 
+for val in "$stage_path" "$compositor_bin" "$session_name" "$launcher_path"; do
+  case "$val" in
+    *$'\n'*|*$'\r'*)
+      echo "install-session: control characters are not allowed in paths or session name" >&2
+      exit 2
+      ;;
+  esac
+done
+
 check_writable_dir "$bin_dir"
 check_writable_dir "$wayland_sessions_dir"
 
@@ -129,7 +138,8 @@ if [ -r "\$env_file" ]; then
   set +a
 fi
 
-stage_path="\${PROSCENIUM_STAGE:-\${PROSCENIUM_WORLD:-$quoted_stage}}"
+default_stage=$quoted_stage
+stage_path="\${PROSCENIUM_STAGE:-\${PROSCENIUM_WORLD:-\$default_stage}}"
 export PROSCENIUM_STAGE="\$stage_path"
 export PROSCENIUM_REMOTE="\${PROSCENIUM_REMOTE:-127.0.0.1:8080}"
 export WLR_RENDERER="\${WLR_RENDERER:-gles2}"

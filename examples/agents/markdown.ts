@@ -126,8 +126,8 @@ export function renderInlineMarkdown(
     return `\u0000${idx}\u0000`;
   };
 
-  // 1. Protect inline code spans first (supports double or single backticks)
-  let out = text.replace(/``([^`\n]+?)``|`([^`\n]+)`/g, (_, dbl?: string, sgl?: string) => {
+  // 1. Strip NUL bytes (reserved as token delimiters) and protect inline code spans first
+  let out = text.replace(/\u0000/g, "").replace(/``([^`\n]+?)``|`([^`\n]+)`/g, (_, dbl?: string, sgl?: string) => {
     const code = (dbl ?? sgl ?? "").trim();
     return stash(
       `<span font="monospace" background="${pal.codeBg}" foreground="${pal.code}">\u2009${escapePango(code)}\u2009</span>`,

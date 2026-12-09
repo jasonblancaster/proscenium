@@ -176,7 +176,7 @@ function startHelper(): void {
     return;
   }
 
-  const proc = spawn("python3", ["-u", helperPath], {
+  const proc = spawn("python3", ["-I", "-u", helperPath], {
     stdio: ["pipe", "pipe", "pipe"],
   });
   runtime.proc = proc;

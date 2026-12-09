@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { readdir, readFile, readlink, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
+import { mkdir, readdir, readFile, readlink, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { launch } from "proscenium";
 import {
   AGENT_PERSONAS,
@@ -83,13 +84,22 @@ export function createAgentSessionId(kind: AgentKind): string {
   return `ag_${kind}_${stamp}${sessionSeq}`;
 }
 
+function isSafeTmuxSessionId(sessionId: string): boolean {
+  return /^[A-Za-z0-9._-]{1,128}$/.test(sessionId) && !sessionId.startsWith("-");
+}
+
+function isSafeTmuxKey(key: string): boolean {
+  return /^[A-Za-z0-9_+.-]{1,32}$/.test(key) && !key.startsWith("-");
+}
+
 export function spawnAgent(kind: AgentKind, cwd: string, isDark: boolean): AgentSessionMeta {
   const persona = AGENT_PERSONAS[kind];
   const targetDir = cwd.trim() || homedir();
   const sessionId = createAgentSessionId(kind);
   const label = basename(targetDir) || targetDir;
 
-  const extraPath = "/home/sho/.local/bin:/home/sho/.vite-plus/bin";
+  const home = homedir();
+  const extraPath = `${join(home, ".local", "bin")}:${join(home, ".vite-plus", "bin")}`;
   const waylandEnv =
     `export XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 ELECTRON_OZONE_PLATFORM_HINT=auto` +
     ` PATH=${shellQuote(extraPath)}:"$PATH"`;
@@ -159,6 +169,7 @@ export function reattachTmuxSession(
   cwd: string,
   isDark: boolean,
 ): void {
+  if (!isSafeTmuxSessionId(sessionId)) return;
   const persona = AGENT_PERSONAS[kind];
   const targetDir = cwd.trim() || homedir();
   const label = basename(targetDir) || targetDir;
@@ -219,6 +230,7 @@ export async function listOrphanTmuxSessions(
 }
 
 export async function sendAgentPrompt(sessionId: string, text: string): Promise<void> {
+  if (!isSafeTmuxSessionId(sessionId)) return;
   const cleaned = text.replace(/\r/g, "");
   if (!cleaned) return;
   await runCmd("tmux", ["send-keys", "-t", sessionId, "-l", "--", cleaned]);
@@ -226,6 +238,7 @@ export async function sendAgentPrompt(sessionId: string, text: string): Promise<
 }
 
 export async function sendAgentKey(sessionId: string, key: string): Promise<void> {
+  if (!isSafeTmuxSessionId(sessionId) || !isSafeTmuxKey(key)) return;
   if (key === "y" || key === "n") {
     await runCmd("tmux", ["send-keys", "-t", sessionId, key, "Enter"]);
     return;
@@ -234,16 +247,24 @@ export async function sendAgentKey(sessionId: string, key: string): Promise<void
 }
 
 export async function killAgentSession(sessionId: string): Promise<void> {
+  if (!isSafeTmuxSessionId(sessionId)) return;
   await runCmd("tmux", ["kill-session", "-t", sessionId]);
 }
 
-const ATTACHED_SESSIONS_FILE = join(tmpdir(), `proscenium-attached-${process.getuid?.() ?? "user"}.json`);
+const ATTACHED_SESSIONS_FILE = join(
+  process.env.XDG_RUNTIME_DIR || join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")),
+  "proscenium",
+  "attached-sessions.json",
+);
 
 export async function saveAttachedSessions(sessionIds: readonly string[]): Promise<void> {
+  const tmp = `${ATTACHED_SESSIONS_FILE}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    await writeFile(ATTACHED_SESSIONS_FILE, JSON.stringify([...new Set(sessionIds)]), "utf8");
+    await mkdir(dirname(ATTACHED_SESSIONS_FILE), { recursive: true, mode: 0o700 });
+    await writeFile(tmp, JSON.stringify([...new Set(sessionIds)]), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(tmp, ATTACHED_SESSIONS_FILE);
   } catch {
-    // Ignore transient fs errors.
+    await rm(tmp, { force: true }).catch(() => {});
   }
 }
 
@@ -335,6 +356,19 @@ export async function captureAgentTelemetry(
   sessionId: string,
   prevHash?: string,
 ): Promise<AgentTelemetry> {
+  if (!isSafeTmuxSessionId(sessionId)) {
+    return {
+      status: "exited",
+      preview: "Invalid session identifier",
+      attentionLine: null,
+      cwd: null,
+      foregroundCommand: null,
+      detectedAgentKind: null,
+      pinnedTranscriptId: null,
+      hash: "exited",
+      updatedAt: Date.now(),
+    };
+  }
   const [raw, paneMeta] = await Promise.all([
     runCmd("tmux", ["capture-pane", "-p", "-t", sessionId, "-S", "-20"], 2000),
     runCmd(
@@ -452,7 +486,7 @@ export async function discoverWorkspaces(): Promise<WorkspaceOption[]> {
     }
   };
 
-  await addIfDir("/home/sho/fun/proscenium", "proscenium");
+  await addIfDir(process.cwd());
   const funDir = join(home, "fun");
   try {
     const entries = await readdir(funDir, { withFileTypes: true });
@@ -498,15 +532,16 @@ export function spawnHerdrConsole(
         : display.includes("opencode")
           ? "opencode"
           : "shell";
+  if (!pane.terminal_id || pane.terminal_id.startsWith("-") || /[\r\n\0]/.test(pane.terminal_id)) return;
   const persona = AGENT_PERSONAS[kind];
   const herdrCmd = [herdr, ...sessionArgs(session)].map(shellQuote).join(" ");
   const termId = shellQuote(pane.terminal_id);
   const script = [
     `e=$(mktemp)`,
-    `${herdrCmd} terminal attach ${termId} 2>"$e"; s=$?`,
+    `${herdrCmd} terminal attach -- ${termId} 2>"$e"; s=$?`,
     `if grep -q "already has an attached client" "$e"; then`,
     `  rm -f "$e"; printf '\\n%s\\n' "Pane is attached elsewhere. Press Enter to take over; Ctrl+C closes."`,
-    `  read -r _ && exec ${herdrCmd} terminal attach --takeover ${termId}`,
+    `  read -r _ && exec ${herdrCmd} terminal attach --takeover -- ${termId}`,
     `fi`,
     `[ "$s" = 0 ] || { cat "$e"; printf '\\n%s' "Could not attach console. Press Enter to close."; read -r _; }`,
     `rm -f "$e"`,
@@ -525,6 +560,7 @@ export function spawnHerdrConsole(
     "-T",
     `herdr · ${agent?.name || agent?.agent || pane.pane_id}`,
     ...palette,
+    "--",
     "sh",
     "-c",
     script,

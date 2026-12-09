@@ -70,7 +70,9 @@ installed = pathlib.Path.home() / '.local' / 'share' / 'fonts' / 'proscenium-per
 
 
 def download(url):
-    with urllib.request.urlopen(url) as response:
+    if not url.startswith('https://'):
+        raise SystemExit(f'Refusing non-HTTPS URL: {url}')
+    with urllib.request.urlopen(url, timeout=120) as response:
         return response.read()
 
 
@@ -83,9 +85,12 @@ def convert(source, target):
                    '-vf', "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease,fps='min(30,source_fps)'",
                    '-b:v', '0', '-crf', '33', '-row-mt', '1', str(pending)]
     elif shutil.which('cvlc'):
+        pending_str = str(pending)
+        if any(ch in pending_str for ch in ',{}\'"\r\n\x00'):
+            raise SystemExit(f'Refusing unsafe path for cvlc sout: {pending_str}')
         command = ['cvlc', '-q', '--no-sout-audio', str(source), '--sout',
                    '#transcode{vcodec=VP90,vb=0,maxwidth=1920,maxheight=1080,fps=30,venc=avcodec{codec=libvpx-vp9}}'
-                   f':std{{access=file,mux=webm,dst={pending}}}', 'vlc://quit']
+                   f':std{{access=file,mux=webm,dst={pending_str}}}', 'vlc://quit']
     else:
         raise SystemExit('Converting the videos needs ffmpeg or VLC (cvlc).')
     subprocess.run(command, check=True, stdin=subprocess.DEVNULL)

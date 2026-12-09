@@ -72,8 +72,13 @@ export function useClipHistory(): ClipHistory {
   );
 }
 
-/** What was put on the clipboard only to be pasted, and is not kept: an emoji, as Omarchy copies it marked sensitive. */
+/** What was put on the clipboard only to be pasted or kept sensitive, and is not kept in history. */
 let unkept: string | null = null;
+
+/** Marks TEXT so the clipboard history keeper ignores it when it arrives on the clipboard. */
+export function markUnkept(text: string): void {
+  unkept = text;
+}
 
 /**
  * Puts TEXT into WINDOW, as Omarchy's pickers do (omarchy-clipboard-paste-text,
@@ -159,8 +164,12 @@ function UniversalKeys() {
 /** One line of TEXT: its whitespace, newlines too, as single spaces. */
 export const oneLine = (text: string) => text.trim().replace(/\s+/g, " ");
 
-/** Whether TEXT is something Alt+Return can open: a link, or a path. */
-const openable = (text: string) => /^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(text.trim()) || /^(?:~|\.{1,2})?\/\S*$/.test(text.trim());
+/** Whether TEXT is something Alt+Return can open: an HTTP(S)/mailto link, or a safe local path. */
+const openable = (text: string) => {
+  const trimmed = text.trim();
+  if (/^(?:https?:\/\/|mailto:)\S+$/i.test(trimmed)) return true;
+  return /^(?:~|\.{1,2})?\/\S*$/.test(trimmed) && !trimmed.startsWith("-");
+};
 
 function ClipboardCard() {
   const session = useSession();
@@ -191,17 +200,18 @@ function ClipboardCard() {
 
   const take = (text: string) => {
     copy(text);
-    session.notify({ icon: "clipboard", title: "Copied", body: oneLine(text) });
+    session.notify({ icon: "clipboard", title: "Copied to clipboard" });
     session.close();
   };
   const paste = (text: string) => {
     session.close();
-    if (!pasteInto(target.current, text, copy)) session.notify({ icon: "clipboard", title: "Copied", body: oneLine(text) });
+    if (!pasteInto(target.current, text, copy)) session.notify({ icon: "clipboard", title: "Copied to clipboard" });
   };
   const open = (text: string) => {
     if (!openable(text)) return;
     session.close();
-    launch(["xdg-open", text.trim().replace(/^~/, process.env.HOME ?? "~")]);
+    const target = text.trim().replace(/^~/, process.env.HOME ?? "~");
+    launch(["xdg-open", "--", target]);
   };
   const askClear = () =>
     clips.length > 0 &&

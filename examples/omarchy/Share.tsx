@@ -29,6 +29,7 @@ import { Pressable, ScrollView, type ScrollViewHandle } from "proscenium/ui";
 import { useMeta } from "../meta/MetaProvider.js";
 import { useCanvas } from "./Canvas.js";
 import { useWorkspaces } from "./Desk.js";
+import { useLocked } from "./Lock.js";
 import { useSession } from "./session.js";
 import { alpha, mouseButton, useLook, type Look } from "./style.js";
 import { fitRectsInBox } from "./system/displays.js";
@@ -982,6 +983,7 @@ export function Share() {
   const { output } = useSession();
   const outputs = useOutputs();
   const shares = useShares();
+  const locked = useLocked();
   const pendingList = shares.filter((share) => share.source === null);
   const pending = pendingList[0];
   const [pickingArea, setPickingArea] = useState(false);
@@ -991,10 +993,16 @@ export function Share() {
     setPickingArea(false);
   }, [pendingId]);
 
+  useEffect(() => {
+    if (!locked) return;
+    setPickingArea(false);
+    for (const share of pendingList) cancelShare(share.id);
+  }, [locked, pendingId]);
+
   const enabledOutputs = outputs.filter((o) => o.enabled);
   const activeOutputs = enabledOutputs.length > 0 ? enabledOutputs : outputs;
 
-  if (!pending) return null;
+  if (locked || !pending) return null;
 
   if (pickingArea && pending.types.includes("screen")) {
     return <AreaPicker pending={pending} outputs={activeOutputs} onDone={() => setPickingArea(false)} />;

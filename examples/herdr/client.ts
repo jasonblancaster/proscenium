@@ -104,6 +104,12 @@ export function cli(args: string[], timeout = 20_000): Promise<{ out: string; er
   });
 }
 
+const MAX_SOCKET_BUFFER = 16 << 20;
+
+function isSafeHerdrId(value: string): boolean {
+  return value.length > 0 && !value.startsWith("-") && !/[\r\n\0]/.test(value);
+}
+
 /** One request on its own connection, as herdr's socket API takes them. */
 export function request<T>(socket: string, method: string, params: object = {}, timeout = 10_000): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -119,13 +125,21 @@ export function request<T>(socket: string, method: string, params: object = {}, 
     connection.on("connect", () => connection.write(`${JSON.stringify({ id: method, method, params })}\n`));
     connection.on("data", (chunk) => {
       buffer += chunk;
+      if (buffer.length > MAX_SOCKET_BUFFER) {
+        fail(new Error(`${method} response exceeded limit`));
+        return;
+      }
       const end = buffer.indexOf("\n");
       if (end < 0) return;
       clearTimeout(timer);
       connection.destroy();
-      const reply = JSON.parse(buffer.slice(0, end)) as { result?: T; error?: { message: string } };
-      if (reply.error) reject(new Error(reply.error.message));
-      else resolve(reply.result as T);
+      try {
+        const reply = JSON.parse(buffer.slice(0, end)) as { result?: T; error?: { message: string } };
+        if (reply.error) reject(new Error(reply.error.message));
+        else resolve(reply.result as T);
+      } catch {
+        reject(new Error(`${method} returned invalid JSON`));
+      }
     });
   });
 }
@@ -197,6 +211,11 @@ class Follower {
       connection.write(`${JSON.stringify({ id: "events", method: "events.subscribe", params: { subscriptions } })}\n`));
     connection.on("data", (chunk) => {
       buffer += chunk;
+      if (buffer.length > MAX_SOCKET_BUFFER) {
+        buffer = "";
+        connection.destroy();
+        return;
+      }
       let end;
       while ((end = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, end);
@@ -328,9 +347,10 @@ export function startSession(session: Session): void {
 
 /** Prompts the agent in PANE, or runs TEXT as a command in a pane without one. */
 export async function sendToPane(session: Session, pane: string, text: string, agent: boolean): Promise<string | null> {
+  if (!isSafeHerdrId(pane)) return "Invalid pane identifier";
   const args = agent
-    ? [...sessionArgs(session), "agent", "prompt", pane, text]
-    : [...sessionArgs(session), "pane", "run", pane, text];
+    ? [...sessionArgs(session), "agent", "prompt", "--", pane, text]
+    : [...sessionArgs(session), "pane", "run", "--", pane, text];
   const { ok, err } = await cli(args);
   if (ok) return null;
   try {
@@ -361,13 +381,15 @@ export async function newWorkspace(session: Session, directory: string, label: s
 
 /** Closes PANE, ending what runs in it; a tab left without panes closes with it. */
 export async function closePane(session: Session, pane: string): Promise<void> {
-  const { err, ok } = await cli([...sessionArgs(session), "pane", "close", pane]);
+  if (!isSafeHerdrId(pane)) throw new Error("Invalid pane identifier");
+  const { err, ok } = await cli([...sessionArgs(session), "pane", "close", "--", pane]);
   if (!ok) throw new Error(err.trim() || "herdr pane close failed");
 }
 
 /** Closes WORKSPACE, ending every tab and pane in it, and the agents running there. */
 export async function closeWorkspace(session: Session, workspace: string): Promise<void> {
-  const { err, ok } = await cli([...sessionArgs(session), "workspace", "close", workspace]);
+  if (!isSafeHerdrId(workspace)) throw new Error("Invalid workspace identifier");
+  const { err, ok } = await cli([...sessionArgs(session), "workspace", "close", "--", workspace]);
   if (!ok) throw new Error(err.trim() || "herdr workspace close failed");
 }
 

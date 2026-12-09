@@ -58,7 +58,8 @@ import {
 } from "proscenium";
 import { useTime } from "../lib/system/clock.js";
 import { useBlank } from "./Blank.js";
-import { closeVoice } from "./system/voice.js";
+import { closeVoice, useVoiceOpen } from "./system/voice.js";
+import { cancelPolkitRequest } from "./system/polkit.js";
 import { restPointer } from "./Desk.js";
 import { monthNames, weekdayIndex, weekdayNames } from "./popups/calendar.js";
 import { useSession, useSurfaceIs } from "./session.js";
@@ -137,7 +138,7 @@ async function check(typed: string): Promise<boolean> {
     const answer = await ask("python3", ["-I", pamHelper, service, user], typed);
     if (answer === 0 || answer === 1) return answer === 0;
   }
-  const right = (await ask(helper, [user, "nullok"], typed)) === 0;
+  const right = (await ask(helper, [user, "nonull"], typed)) === 0;
   if (!right) await new Promise((resolve) => setTimeout(resolve, refusalPause));
   return right;
 }
@@ -145,6 +146,14 @@ async function check(typed: string): Promise<boolean> {
 /** The state every user of the lock shares, kept across reloads and restarts. */
 function useLockState() {
   return usePersistentState("omarchy.locked", false);
+}
+
+/** Tracks whether the session is currently locked for non-React callers (e.g. voice assistant). */
+let currentLocked = false;
+
+/** Returns whether the session is currently locked. */
+export function isSessionLocked(): boolean {
+  return currentLocked;
 }
 
 /** Whether the session is locked: the shell's keys and bindings stand down while it is. */
@@ -232,8 +241,10 @@ export function Lock() {
   const session = useSession();
   const outputs = useOutputs();
   const [locked, setLocked] = useLockState();
+  currentLocked = locked;
   // Only while locked does what opens matter here.
   const anyOpen = useSurfaceIs((surface) => locked && surface !== null);
+  const voiceOpen = useVoiceOpen();
   const [stage, setStage] = useState<Stage>(locked ? "held" : "away");
   // Whether it came by being locked just now, and so arrives; what a reload finds locked is simply there.
   const [arrives, setArrives] = useState(false);
@@ -266,6 +277,8 @@ export function Lock() {
       if (phrase() !== "") console.error("[omarchy] lock: OMARCHY_LOCK_PHRASE is set, so the lock opens with that phrase and not the account's password");
       session.close();
       closeVoice();
+      cancelPolkitRequest();
+      currentLocked = true;
       setArrives(!instantly);
       typed.current = "";
       setCount(0);
@@ -299,6 +312,8 @@ export function Lock() {
   useEffect(() => {
     if (!sessionLocked || latest.current.locked) return;
     closeVoice();
+    cancelPolkitRequest();
+    currentLocked = true;
     setLocked(true);
     setStage("held");
   }, [sessionLocked]);
@@ -306,9 +321,9 @@ export function Lock() {
   // Whatever opens over the desktop while locked (a timer, a recording ending) is closed at once:
   // the lock's hold on the keyboard is the only one.
   useEffect(() => {
-    if (locked) closeVoice();
+    if (locked && voiceOpen) closeVoice();
     if (locked && anyOpen) session.close();
-  }, [locked, anyOpen]);
+  }, [locked, anyOpen, voiceOpen]);
 
   // Once it has come, an output plugged in meanwhile is simply covered, not played to.
   useEffect(() => {

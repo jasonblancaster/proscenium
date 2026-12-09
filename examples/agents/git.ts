@@ -348,10 +348,14 @@ export async function checkoutBranch(
   root: string,
   branchName: string,
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await execGit(root, ["checkout", branchName], 8000);
+  const clean = branchName.trim();
+  if (!clean || clean.startsWith("-") || /[\s\0~^:?*[\]\\]/.test(clean) || clean.includes("..")) {
+    return { ok: false, error: "Invalid branch name" };
+  }
+  const res = await execGit(root, ["checkout", clean], 8000);
   if (res.ok) return { ok: true };
   const firstErr = res.stderr.trim().split(/\r?\n/)[0] || res.stdout.trim();
-  return { ok: false, error: firstErr || `Unable to checkout ${branchName}` };
+  return { ok: false, error: firstErr || `Unable to checkout ${clean}` };
 }
 
 export function watchRepoGitState(

@@ -112,14 +112,15 @@ const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
  * pane at a time; if another holds it, the console asks before taking it over.
  */
 function openConsole({ session, pane, agent }: Selection) {
+  if (!pane.terminal_id || pane.terminal_id.startsWith("-") || /[\r\n\0]/.test(pane.terminal_id)) return;
   const herdrArgs = [herdr, ...sessionArgs(session)].map(quote).join(" ");
   const id = quote(pane.terminal_id);
   const script = [
     `e=$(mktemp)`,
-    `${herdrArgs} terminal attach ${id} 2>"$e"; s=$?`,
+    `${herdrArgs} terminal attach -- ${id} 2>"$e"; s=$?`,
     `if grep -q "already has an attached client" "$e"; then`,
     `  rm -f "$e"; printf '\\n%s\\n' "This pane is attached in another client. Enter takes it over; Ctrl+C closes."`,
-    `  read _ && exec ${herdrArgs} terminal attach --takeover ${id}`,
+    `  read _ && exec ${herdrArgs} terminal attach --takeover -- ${id}`,
     `fi`,
     `[ "$s" = 0 ] || { cat "$e"; printf '\\n%s' "The console could not attach. Enter closes."; read _; }`,
     `rm -f "$e"`,
@@ -130,6 +131,7 @@ function openConsole({ session, pane, agent }: Selection) {
     "--app-id", `${consolePrefix}${session.name}/${pane.pane_id}`,
     "--title", `herdr · ${agent?.name || agent?.agent || pane.pane_id}`,
     ...(directoryOf(pane) ? ["--working-directory", directoryOf(pane)!] : []),
+    "--",
     "sh", "-c", script,
   ]);
 }

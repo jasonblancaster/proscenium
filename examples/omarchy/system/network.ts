@@ -6,7 +6,9 @@
  * appearing or its signal changing.
  */
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { useEffect, useSyncExternalStore } from "react";
 import { launch } from "proscenium";
 import { debounced, follow, Source } from "../../lib/system/source.js";
@@ -393,13 +395,52 @@ async function sampleJoin(point: AccessPoint): Promise<Outcome> {
   return { ok: true, stdout: "", error: "" };
 }
 
+function isSafeSsid(ssid: string): boolean {
+  return ssid.length > 0 && !ssid.startsWith("-") && !/[\r\n\0]/.test(ssid);
+}
+
 export async function connectWifi(point: AccessPoint, password?: string): Promise<Outcome> {
+  if (!isSafeSsid(point.ssid)) {
+    return { ok: false, stdout: "", error: "Invalid network SSID" };
+  }
+  if (password !== undefined && /[\r\n\0]/.test(password)) {
+    return { ok: false, stdout: "", error: "Invalid characters in Wi-Fi password" };
+  }
   wifi.set({ ...wifi.value, joining: point.ssid, busy: { ssid: point.ssid, doing: "connect" }, failed: null });
   if (fixtures) return settle(point.ssid, await sampleJoin(point));
   const wait = ["--wait", "30"];
-  const outcome = point.known
-    ? await call("nmcli", [...wait, "connection", "up", "id", point.ssid], 35)
-    : await call("nmcli", [...wait, "device", "wifi", "connect", point.ssid, ...(password ? ["password", password] : [])], 35);
+  let outcome: Outcome;
+  if (point.known) {
+    outcome = await call("nmcli", [...wait, "connection", "up", "id", point.ssid], 35);
+  } else if (password) {
+    const dir = mkdtempSync(join(process.env.XDG_RUNTIME_DIR || tmpdir(), "omarchy-wifi-"));
+    const secretFile = join(dir, "psk");
+    try {
+      writeFileSync(secretFile, `802-11-wireless-security.psk:${password}\n`, { mode: 0o600, flag: "wx" });
+      const device = network.value.wifi?.device;
+      const addArgs = [
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        ...(device ? ["ifname", device] : []),
+        "con-name",
+        point.ssid,
+        "ssid",
+        point.ssid,
+        "wifi-sec.key-mgmt",
+        "wpa-psk",
+      ];
+      const added = await call("nmcli", addArgs, 15);
+      outcome = added.ok
+        ? await call("nmcli", [...wait, "connection", "up", "id", point.ssid, "passwd-file", secretFile], 35)
+        : added;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } else {
+    outcome = await call("nmcli", [...wait, "device", "wifi", "connect", point.ssid], 35);
+  }
   if (!outcome.ok && !point.known) await call("nmcli", ["connection", "delete", "id", point.ssid]);
   return settle(point.ssid, outcome);
 }
@@ -420,6 +461,9 @@ export async function disconnectWifi(point: AccessPoint): Promise<Outcome> {
 
 /** Forgets a saved network: its saved connection is deleted, so it no longer joins by itself. */
 export async function forgetWifi(point: AccessPoint): Promise<Outcome> {
+  if (!isSafeSsid(point.ssid)) {
+    return { ok: false, stdout: "", error: "Invalid network SSID" };
+  }
   wifi.set({ ...wifi.value, busy: { ssid: point.ssid, doing: "forget" }, failed: null });
   if (fixtures) {
     await later(700);

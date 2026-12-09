@@ -3,7 +3,7 @@
 // and answers the page's requests over herdr/channel.ts.
 
 import { execFile } from "node:child_process";
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
@@ -86,10 +86,29 @@ async function walk(root: string): Promise<string[]> {
   return out;
 }
 
-/** Reads PATH (relative to ROOT) for the viewer; refuses paths that leave ROOT. */
-export async function readFile(root: string, path: string): Promise<OpenFile> {
+function isContained(parent: string, child: string): boolean {
+  const prefix = parent.endsWith(sep) ? parent : parent + sep;
+  return child === parent || child.startsWith(prefix);
+}
+
+/** Resolves PATH inside ROOT and verifies the canonical (symlink-resolved) path remains inside ROOT. */
+async function canonicalInside(root: string, path: string): Promise<string | null> {
+  if (path.includes("\0")) return null;
   const full = resolve(root, path);
-  if (full !== root && !full.startsWith(root.endsWith(sep) ? root : root + sep)) {
+  if (!isContained(resolve(root), full)) return null;
+  try {
+    const [realRoot, realFull] = await Promise.all([realpath(root), realpath(full)]);
+    return isContained(realRoot, realFull) ? realFull : null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return full;
+    return null;
+  }
+}
+
+/** Reads PATH (relative to ROOT) for the viewer; refuses paths (and symlinks) that leave ROOT. */
+export async function readFile(root: string, path: string): Promise<OpenFile> {
+  const full = await canonicalInside(root, path);
+  if (!full) {
     return { path, content: "outside the worktree", truncated: false, binary: true };
   }
   let handle;
@@ -101,7 +120,9 @@ export async function readFile(root: string, path: string): Promise<OpenFile> {
     return { path, content: (error as Error).message, truncated: false, binary: true };
   }
   try {
-    const { size } = await handle.stat();
+    const info = await handle.stat();
+    if (!info.isFile()) return { path, content: "not a regular file", truncated: false, binary: true };
+    const { size } = info;
     const buffer = Buffer.alloc(Math.min(size, maxBytes));
     await handle.read(buffer, 0, buffer.length, 0);
     const binary = buffer.subarray(0, 8000).includes(0);
@@ -118,7 +139,14 @@ export async function readFile(root: string, path: string): Promise<OpenFile> {
 
 /** PATH as HEAD has it, for the viewer's diff; "" for a file HEAD lacks, as an untracked one. */
 export async function originalFile(root: string, path: string): Promise<string> {
-  const text = await git(root, ["show", `HEAD:./${path}`]);
+  let clean: string;
+  try {
+    clean = relative(resolve(root), insideRepo(root, path));
+  } catch {
+    return "";
+  }
+  if (!clean || clean.startsWith("..") || clean.includes("\0")) return "";
+  const text = await git(root, ["show", `HEAD:./${clean}`]);
   return text === null ? "" : text.slice(0, maxBytes);
 }
 
@@ -129,12 +157,15 @@ const imageTypes: Record<string, string> = {
 
 /** An image in the project as a data: URL, for a markdown file that shows it. */
 export async function readImage(root: string, path: string): Promise<string> {
-  const type = imageTypes[path.split(".").pop()?.toLowerCase() ?? ""];
-  const full = resolve(root, path);
-  if (!type || !full.startsWith(root.endsWith(sep) ? root : root + sep)) throw new Error("not an image in the project");
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  const type = Object.hasOwn(imageTypes, ext) ? imageTypes[ext] : undefined;
+  const full = type ? await canonicalInside(root, path) : null;
+  if (!type || !full) throw new Error("not an image in the project");
   const handle = await open(full, "r");
   try {
-    const { size } = await handle.stat();
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("not a regular file");
+    const { size } = info;
     if (size > 4 << 20) throw new Error("image too large");
     const buffer = Buffer.alloc(size);
     await handle.read(buffer, 0, size, 0);
@@ -214,20 +245,31 @@ const maxDirectories = 400;
  */
 export async function listDirectories(path: string): Promise<{ base: string | null; directories: string[] }> {
   if (path) {
+    const home = homedir();
     const typed = expandHome(path);
     const base = path.endsWith("/") ? typed : dirname(typed);
+    let realBase: string;
+    let realHome: string;
+    try {
+      [realHome, realBase] = await Promise.all([realpath(home), realpath(base)]);
+    } catch {
+      return { base, directories: [] };
+    }
+    if (!isContained(realHome, realBase)) {
+      return { base, directories: [] };
+    }
     let entries;
     try {
-      entries = await readdir(base, { withFileTypes: true });
+      entries = await readdir(realBase, { withFileTypes: true });
     } catch {
       return { base, directories: [] };
     }
     const directories = entries
       .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-      .map((entry) => join(base, entry.name))
+      .map((entry) => join(realBase, entry.name))
       .sort((a, b) => Number(a.includes("/.")) - Number(b.includes("/.")) || a.localeCompare(b))
       .slice(0, maxDirectories);
-    return { base, directories };
+    return { base: realBase, directories };
   }
   const known = await new Promise<string | null>((done) => {
     execFile("zoxide", ["query", "--list"], { timeout: 5000, maxBuffer: 16 << 20 }, (error, out) =>

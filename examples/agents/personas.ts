@@ -119,7 +119,7 @@ export const AGENT_PERSONAS: Record<AgentKind, AgentPersona> = {
     accentSoft: "#e07a5f2b",
     accentBorder: "#e07a5f99",
     accentGlow: "#e07a5f24",
-    command: "/home/sho/.local/bin/claude",
+    command: "claude",
     launchable: true,
     promptPlaceholder: "Message Claude Code...",
     quickActions: [
@@ -143,7 +143,7 @@ export const AGENT_PERSONAS: Record<AgentKind, AgentPersona> = {
     accentSoft: "#10b98129",
     accentBorder: "#10b98199",
     accentGlow: "#10b98122",
-    command: "/home/sho/.local/bin/codex",
+    command: "codex",
     launchable: true,
     promptPlaceholder: "Give Codex a task...",
     quickActions: [
@@ -167,7 +167,7 @@ export const AGENT_PERSONAS: Record<AgentKind, AgentPersona> = {
     accentSoft: "#7c8aff2c",
     accentBorder: "#7c8aff99",
     accentGlow: "#7c8aff24",
-    command: "/home/sho/.local/bin/agy",
+    command: "agy",
     launchable: true,
     promptPlaceholder: "Ask Antigravity CLI...",
     quickActions: [
@@ -191,7 +191,7 @@ export const AGENT_PERSONAS: Record<AgentKind, AgentPersona> = {
     accentSoft: "#06b6d429",
     accentBorder: "#06b6d499",
     accentGlow: "#06b6d422",
-    command: "/home/sho/.vite-plus/bin/opencode",
+    command: "opencode",
     launchable: true,
     promptPlaceholder: "Prompt OpenCode...",
     quickActions: [
@@ -288,7 +288,7 @@ export function isTerminalAppId(appId: string): boolean {
 }
 
 export function isAgentKind(value: string): value is AgentKind {
-  return value in AGENT_PERSONAS;
+  return Object.hasOwn(AGENT_PERSONAS, value);
 }
 
 export function agentAppId(kind: AgentKind, sessionId: string): string {

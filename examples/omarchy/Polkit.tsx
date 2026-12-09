@@ -8,6 +8,7 @@ import { userInfo } from "node:os";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Rect, scale, Screen, Text, translate, useKeyboardGrab, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable } from "proscenium/ui";
+import { useLocked } from "./Lock.js";
 import { useSession } from "./session.js";
 import { alpha, useLook } from "./style.js";
 import { cancelPolkitRequest, parsePolkitMessage, submitPolkitResponse, usePolkit, type PolkitPrompt } from "./system/polkit.js";
@@ -313,8 +314,13 @@ export function Polkit() {
   const { output } = useSession();
   const outputs = useOutputs();
   const prompt = usePolkit();
+  const locked = useLocked();
 
-  if (!prompt) return null;
+  useEffect(() => {
+    if (locked && prompt) cancelPolkitRequest();
+  }, [locked, prompt]);
+
+  if (locked || !prompt) return null;
 
   return (
     <>

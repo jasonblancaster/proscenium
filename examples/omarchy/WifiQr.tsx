@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Box, Rect, Screen, Text, useClipboard, useKeyboardGrab, useOutputs, type StageKeyEvent } from "proscenium";
 import { Pressable } from "proscenium/ui";
+import { markUnkept } from "./Clipboard.js";
 import { useSession, useSurfaceIs } from "./session.js";
 import { alpha, useLook } from "./style.js";
 import { call } from "./system/exec.js";
@@ -218,6 +219,7 @@ export function WifiQr() {
 
   function copyPassword() {
     if (!password) return;
+    markUnkept(password);
     copy(password);
     setCopied(true);
     notify({ icon: "copy", title: "Wi-Fi password copied", body: qr?.ssid || surface?.ssid || "" });

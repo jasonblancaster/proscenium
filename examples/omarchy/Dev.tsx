@@ -17,32 +17,40 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { useEffect } from "react";
 import { encodePng, screenshot, useOutputs } from "proscenium";
+import { isSessionLocked } from "./Lock.js";
 
 const directory = process.env.OMARCHY_SHOTS;
+const SAFE_SHOT_NAME = /^[A-Za-z0-9._-]+$/;
+const MAX_BURST_COUNT = 60;
 
 export function DevShots() {
   const output = useOutputs()[0]?.name;
 
   useEffect(() => {
     if (!directory || !output) return;
-    mkdirSync(directory, { recursive: true });
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
     const taking = new Set<string>();
 
     async function shoot(name: string) {
-      await writeFile(join(directory!, `${name}.png`), await encodePng(await screenshot({ output })));
+      if (!SAFE_SHOT_NAME.test(name) || isSessionLocked()) return;
+      await writeFile(join(directory!, `${name}.png`), await encodePng(await screenshot({ output })), { mode: 0o600 });
     }
 
     async function take(request: string) {
       if (taking.has(request)) return;
       taking.add(request);
       try {
-        const burst = /^burst-(.+)-(\d+)-(\d+)$/.exec(request);
+        if (isSessionLocked()) return;
+        const burst = /^burst-([A-Za-z0-9._-]+)-(\d+)-(\d+)$/.exec(request);
         if (burst) {
-          const [, name, count, apart] = burst;
+          const [, name, rawCount, rawApart] = burst;
+          const count = Math.min(MAX_BURST_COUNT, Math.max(1, Number(rawCount)));
+          const apart = Math.min(5000, Math.max(10, Number(rawApart)));
           const shots: { shot: ReturnType<typeof screenshot>; file: string }[] = [];
           const started = performance.now();
-          for (let frame = 0; frame < Number(count); frame++) {
-            const due = started + frame * Number(apart);
+          for (let frame = 0; frame < count; frame++) {
+            if (isSessionLocked()) break;
+            const due = started + frame * apart;
             const wait = due - performance.now();
             if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
             // The pixels are read now and encoded once the burst is over, so encoding takes no time from the world
@@ -50,8 +58,8 @@ export function DevShots() {
             const stamp = Math.round(performance.now() - started);
             shots.push({ shot: screenshot({ output }), file: `${name}-${String(frame).padStart(2, "0")}-${stamp}ms.png` });
           }
-          for (const { shot, file } of shots) await writeFile(join(directory!, file), await encodePng(await shot));
-        } else {
+          for (const { shot, file } of shots) await writeFile(join(directory!, file), await encodePng(await shot), { mode: 0o600 });
+        } else if (request.startsWith("shoot-")) {
           await shoot(request.slice("shoot-".length));
         }
       } catch (error) {

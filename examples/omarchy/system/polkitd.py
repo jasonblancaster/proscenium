@@ -166,7 +166,7 @@ def lookup_requester(message):
         return ""
     try:
         out = subprocess.run(
-            ["python3", REQUESTER_SCRIPT, m.group(1)],
+            ["python3", "-I", REQUESTER_SCRIPT, m.group(1)],
             capture_output=True,
             text=True,
             timeout=0.5,
@@ -238,7 +238,37 @@ def start_polkit_session(req):
     session.initiate()
 
 
+def is_authority_sender(conn, sender):
+    if not sender or conn is None:
+        return False
+    try:
+        res = conn.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetNameOwner",
+            GLib.Variant("(s)", (AUTHORITY_NAME,)),
+            GLib.VariantType("(s)"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        owner = res.unpack()[0]
+        return bool(owner) and sender == owner
+    except Exception:
+        return False
+
+
 def on_call(_conn, _sender, _path, _iface, method, params, invocation):
+    if not is_authority_sender(_conn, _sender):
+        try:
+            invocation.return_dbus_error(
+                "org.freedesktop.PolicyKit1.Error.NotAuthorized",
+                "Only the PolicyKit authority may invoke the authentication agent",
+            )
+        except Exception:
+            pass
+        return
     if method == "BeginAuthentication":
         action_id, message, _icon_name, _details, cookie, identities = params.unpack()
         uid = pick_uid(identities)
