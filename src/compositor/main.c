@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -74,6 +75,7 @@ struct options {
     int screen_sharing;
     int outputs;
     bool damage_debug;
+    bool allow_data_control;
     bool once, dev;
     /* --remote: PORT or ADDRESS:PORT to stream to browsers on, or NULL. */
     const char *remote;
@@ -88,7 +90,7 @@ static void usage(void) {
     printf("Usage: proscenium [--script WORLD.tsx] [--socket PATH]\n"
            "                  [--headless [--size WxH] [--outputs N]] [--no-xwayland]\n"
            "                  [--screen-sharing | --no-screen-sharing] [--damage-debug]\n"
-           "                  [--run-for SECONDS] [--once] [--dev]\n"
+           "                  [--allow-data-control] [--run-for SECONDS] [--once] [--dev]\n"
            "                  [--remote [ADDRESS:]PORT] [--remote-token TOKEN]\n");
 }
 
@@ -106,6 +108,7 @@ static bool parse_options(int argc, char **argv, struct options *options) {
         {"outputs", required_argument, NULL, 'O'},  {"run-for", required_argument, NULL, 'r'},
         {"no-xwayland", no_argument, NULL, 'X'},    {"no-screen-sharing", no_argument, NULL, 'P'},
         {"screen-sharing", no_argument, NULL, 'p'}, {"damage-debug", no_argument, NULL, 'd'},
+        {"allow-data-control", no_argument, NULL, 'C'},
         {"once", no_argument, NULL, 'o'},           {"dev", no_argument, NULL, 'D'},
         {"remote", required_argument, NULL, 'R'},   {"remote-token", required_argument, NULL, 'T'},
         {"help", no_argument, NULL, 'h'},           {0},
@@ -117,7 +120,10 @@ static bool parse_options(int argc, char **argv, struct options *options) {
         case 'S': options->socket = optarg; break;
         case 'H': options->headless = true; break;
         case 'z':
-            if (sscanf(optarg, "%dx%d", &options->width, &options->height) != 2) return false;
+            if (sscanf(optarg, "%dx%d", &options->width, &options->height) != 2 ||
+                options->width < 1 || options->height < 1 || options->width > 16384 ||
+                options->height > 16384)
+                return false;
             break;
         case 'O': options->outputs = CLAMP(atoi(optarg), 1, 8); break;
         case 'r': options->run_for = atof(optarg); break;
@@ -125,6 +131,7 @@ static bool parse_options(int argc, char **argv, struct options *options) {
         case 'P': options->screen_sharing = false; break;
         case 'p': options->screen_sharing = true; break;
         case 'd': options->damage_debug = true; break;
+        case 'C': options->allow_data_control = true; break;
         case 'o': options->once = true; break;
         case 'D': options->dev = true; break;
         case 'R': options->remote = optarg; break;
@@ -175,7 +182,7 @@ static char *sdk_path(const char *relative) {
 
 /* Start ARGV as a child with the signals the compositor blocks or ignores back to
  * their defaults; an errno value on failure. */
-static int spawn_child(pid_t *pid, char *const argv[]) {
+static int spawn_child_env(pid_t *pid, char *const argv[], char *const envp[]) {
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
     sigset_t defaults, mask;
@@ -185,9 +192,33 @@ static int spawn_child(pid_t *pid, char *const argv[]) {
     posix_spawnattr_setsigdefault(&attributes, &defaults);
     posix_spawnattr_setsigmask(&attributes, &mask);
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
-    int error = posix_spawnp(pid, argv[0], NULL, &attributes, argv, environ);
+    int error = posix_spawnp(pid, argv[0], NULL, &attributes, argv, envp ? envp : environ);
     posix_spawnattr_destroy(&attributes);
     return error;
+}
+
+static int spawn_child(pid_t *pid, char *const argv[]) {
+    return spawn_child_env(pid, argv, environ);
+}
+
+static bool random_token(char out[65]) {
+    unsigned char raw[32];
+    size_t got = 0;
+    while (got < sizeof raw) {
+        ssize_t n = getrandom(raw + got, sizeof raw - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        got += (size_t)n;
+    }
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof raw; i++) {
+        out[i * 2] = hex[raw[i] >> 4];
+        out[i * 2 + 1] = hex[raw[i] & 0xf];
+    }
+    out[64] = '\0';
+    return true;
 }
 
 /* A session owning a seat points the desktop's portals and services at itself,
@@ -217,10 +248,41 @@ static void spawn_director(struct server *server, const struct options *options)
         free(script);
         return;
     }
-    char parent[32];
-    snprintf(parent, sizeof parent, "%d", getpid());
-    setenv("PROSCENIUM_SOCKET", link_path(server->link), 1);
-    setenv("PROSCENIUM_PARENT", parent, 1);
+    char token[65];
+    if (!random_token(token)) {
+        wlr_log(WLR_ERROR, "cannot generate director auth token");
+        free(cli);
+        free(script);
+        return;
+    }
+    link_set_token(server->link, token);
+    size_t env_count = 0;
+    if (environ) while (environ[env_count]) env_count++;
+    char **child_env = xcalloc(env_count + 4, sizeof *child_env);
+    size_t out_env = 0;
+    for (size_t i = 0; i < env_count; i++) {
+        if (!strncmp(environ[i], "PROSCENIUM_SOCKET=", 18) ||
+            !strncmp(environ[i], "PROSCENIUM_PARENT=", 18) ||
+            !strncmp(environ[i], "PROSCENIUM_DIRECTOR_TOKEN=", 26))
+            continue;
+        child_env[out_env++] = environ[i];
+    }
+    char *env_socket = NULL, *env_parent = NULL, *env_token = NULL;
+    if (asprintf(&env_socket, "PROSCENIUM_SOCKET=%s", link_path(server->link)) < 0 ||
+        asprintf(&env_parent, "PROSCENIUM_PARENT=%d", getpid()) < 0 ||
+        asprintf(&env_token, "PROSCENIUM_DIRECTOR_TOKEN=%s", token) < 0) {
+        free(env_socket);
+        free(env_parent);
+        free(env_token);
+        free(child_env);
+        free(cli);
+        free(script);
+        return;
+    }
+    child_env[out_env++] = env_socket;
+    child_env[out_env++] = env_parent;
+    child_env[out_env++] = env_token;
+    child_env[out_env] = NULL;
     char *argv[8];
     int argc = 0;
     argv[argc++] = "node";
@@ -230,11 +292,15 @@ static void spawn_director(struct server *server, const struct options *options)
     if (options->dev) argv[argc++] = "--dev";
     argv[argc++] = script;
     argv[argc] = NULL;
-    int error = spawn_child(&director_pid, argv);
+    int error = spawn_child_env(&director_pid, argv, child_env);
     if (error) {
         wlr_log(WLR_ERROR, "cannot start the director: %s", strerror(error));
         director_pid = 0;
     }
+    free(env_socket);
+    free(env_parent);
+    free(env_token);
+    free(child_env);
     free(cli);
     free(script);
 }
@@ -435,7 +501,7 @@ static bool server_start(struct server *server, const struct options *options) {
     wlr_subcompositor_create(server->wl_display);
     wlr_data_device_manager_create(server->wl_display);
     wlr_primary_selection_v1_device_manager_create(server->wl_display);
-    wlr_data_control_manager_v1_create(server->wl_display);
+    if (options->allow_data_control) wlr_data_control_manager_v1_create(server->wl_display);
     wlr_viewporter_create(server->wl_display);
     wlr_fractional_scale_manager_v1_create(server->wl_display, 1);
     wlr_single_pixel_buffer_manager_v1_create(server->wl_display);

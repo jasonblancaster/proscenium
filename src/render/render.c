@@ -2517,8 +2517,14 @@ struct render_target *render_upload_scratch(struct renderer *renderer) {
     return renderer->upload_scratch;
 }
 
+#define MAX_EFFECT_DEPTH 8
+#define MAX_EFFECT_SIDE 16384
+
 struct render_target *render_effect_target(struct renderer *renderer, int width, int height,
                                            enum render_effect_role role) {
+    if (renderer->effect_depth >= MAX_EFFECT_DEPTH || width <= 0 || height <= 0 ||
+        width > MAX_EFFECT_SIDE || height > MAX_EFFECT_SIDE)
+        return NULL;
     flush_batch(renderer);
     int stepped_width =
         EFFECT_TARGET_STEP * MAX(1, (width + EFFECT_TARGET_STEP - 1) / EFFECT_TARGET_STEP);

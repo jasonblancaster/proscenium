@@ -44,8 +44,14 @@
   const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
   const pick = (k) => params.get(k) || hash.get(k) || "";
 
-  const src = pick("src");
   const token = pick("token");
+  if (params.has("token") || hash.has("token")) {
+    params.delete("token");
+    hash.delete("token");
+    const cleanSearch = params.toString() ? `?${params.toString()}` : "";
+    const cleanHash = hash.toString() ? `#${hash.toString()}` : "";
+    try { history.replaceState(null, "", `${location.pathname}${cleanSearch}${cleanHash}`); } catch {}
+  }
   const output = pick("output");
   const quality = pick("quality");
   const fit = pick("fit");
@@ -53,7 +59,7 @@
   const name = pick("name");
   const color = pick("color");
 
-  if (src) el.setAttribute("src", src);
+  // Self-hosted viewer only connects to its own origin (prevents ?src= phishing/XSS).
   if (token) el.setAttribute("token", token);
   if (output) el.setAttribute("output", output);
   if (quality) el.setAttribute("quality", quality);

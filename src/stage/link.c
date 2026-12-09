@@ -60,6 +60,8 @@ struct link {
     int fd;
     struct wl_event_source *source;
     struct director *director;
+    struct director *candidate;
+    char token[65];
     /* Directors accepted so far: the current one's number. */
     uint64_t serial;
 };
@@ -69,6 +71,26 @@ static void close_director(struct director *director);
 
 const char *link_path(struct link *link) {
     return link->path;
+}
+
+void link_set_token(struct link *link, const char *token) {
+    if (!link) return;
+    if (!token) {
+        link->token[0] = '\0';
+        return;
+    }
+    snprintf(link->token, sizeof link->token, "%s", token);
+}
+
+static bool token_matches(const char *expected, const struct json_value *given) {
+    if (!expected[0]) return true;
+    if (!given || given->type != JSON_STRING) return false;
+    size_t len = strlen(expected);
+    if (given->string.length != len) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < len; i++)
+        diff |= (unsigned char)expected[i] ^ (unsigned char)given->string.chars[i];
+    return diff == 0;
 }
 
 /* True once a director completed its handshake. */
@@ -262,6 +284,7 @@ static void close_director(struct director *director) {
     strbuf_finish(&director->input);
     strbuf_finish(&director->output);
     director->free_idle = wl_event_loop_add_idle(link->server->loop, free_director, director);
+    if (link->candidate == director) link->candidate = NULL;
     if (director->holds_lock) set_lock_held(link->server, false);
     if (link->director == director) {
         link->director = NULL;
@@ -931,12 +954,24 @@ static void handle_line(struct director *director, const char *text, size_t leng
         if (json_is_string(json_get(message, "type"), "hello") &&
             json_integer(json_get(message, "protocol"), 0, 1000, &protocol) &&
             protocol == PROTOCOL_VERSION) {
-            const struct json_value *client = json_given(message, "client");
-            wlr_log(WLR_INFO, "director %s connected",
-                    client && client->type == JSON_STRING ? client->string.chars : "(unnamed)");
-            director->ready = true;
-            send_welcome(director);
-            flush_director(director);
+            struct link *link = director->link;
+            if (!token_matches(link->token, json_given(message, "token"))) {
+                reject_director(director, "Director authentication failed.");
+            } else {
+                const struct json_value *client = json_given(message, "client");
+                wlr_log(WLR_INFO, "director %s connected",
+                        client && client->type == JSON_STRING ? client->string.chars : "(unnamed)");
+                if (link->candidate == director) {
+                    link->candidate = NULL;
+                    if (link->director)
+                        reject_director(link->director, "Replaced by a newer director.");
+                    link->director = director;
+                    link->serial++;
+                }
+                director->ready = true;
+                send_welcome(director);
+                flush_director(director);
+            }
         } else {
             char text_message[64];
             snprintf(text_message, sizeof text_message, "Expected hello for protocol %d.",
@@ -1000,16 +1035,22 @@ static int accept_director(int fd, uint32_t mask, void *data) {
         wlr_log_errno(WLR_ERROR, "accept failed");
         return 0;
     }
-    /* The fatal error stops the old director instead of letting it reconnect. */
-    if (link->director) reject_director(link->director, "Replaced by a newer director.");
+    struct ucred cred;
+    socklen_t cred_len = sizeof cred;
+    if (getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0 ||
+        cred.uid != geteuid()) {
+        wlr_log(WLR_ERROR, "rejecting director connection from unauthorized peer");
+        close(socket);
+        return 0;
+    }
+    if (link->candidate) close_director(link->candidate);
     struct director *director = xcalloc(1, sizeof *director);
     director->link = link;
     director->fd = socket;
     vec_init(&director->pending, sizeof(struct coalesced));
     director->source =
         wl_event_loop_add_fd(link->server->loop, socket, WL_EVENT_READABLE, director_io, director);
-    link->director = director;
-    link->serial++;
+    link->candidate = director;
     return 0;
 }
 
@@ -1021,9 +1062,17 @@ struct link *link_create(struct server *server, const char *path) {
     }
     strcpy(address.sun_path, path);
     struct stat st;
-    if (stat(path, &st) == 0) {
-        /* A file nothing accepts on is stale; one that answers belongs to a live compositor. */
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            wlr_log(WLR_ERROR, "Refusing to replace non-socket path %s", path);
+            return NULL;
+        }
+        /* A socket nothing accepts on is stale; one that answers belongs to a live compositor. */
         int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (probe < 0) {
+            wlr_log_errno(WLR_ERROR, "cannot probe socket %s", path);
+            return NULL;
+        }
         bool alive = connect(probe, (struct sockaddr *)&address, sizeof address) == 0;
         close(probe);
         if (alive) {
@@ -1033,11 +1082,13 @@ struct link *link_create(struct server *server, const char *path) {
         unlink(path);
     }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&address, sizeof address) < 0 ||
-        chmod(path, 0600) < 0 || listen(fd, 4) < 0) {
+    mode_t old_umask = umask(0077);
+    bool bound = fd >= 0 && bind(fd, (struct sockaddr *)&address, sizeof address) == 0;
+    umask(old_umask);
+    if (!bound || chmod(path, 0600) < 0 || listen(fd, 4) < 0) {
         wlr_log_errno(WLR_ERROR, "cannot listen on %s", path);
         if (fd >= 0) close(fd);
-        unlink(path);
+        if (bound) unlink(path);
         return NULL;
     }
     struct link *link = xcalloc(1, sizeof *link);
@@ -1050,6 +1101,12 @@ struct link *link_create(struct server *server, const char *path) {
 
 void link_destroy(struct link *link) {
     if (!link) return;
+    struct director *candidate = link->candidate;
+    if (candidate) {
+        close_director(candidate);
+        wl_event_source_remove(candidate->free_idle);
+        free(candidate);
+    }
     struct director *director = link->director;
     if (director) {
         close_director(director);

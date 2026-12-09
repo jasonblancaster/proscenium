@@ -153,8 +153,8 @@ static void send_captured(struct server *server, int64_t id, const char *path, i
     message_send(server, &message, NULL);
 }
 
-static bool write_file(const char *path, const void *bytes, size_t length) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+static bool write_file(char *path, const void *bytes, size_t length) {
+    int fd = mkostemps(path, 5, O_CLOEXEC);
     if (fd < 0) return false;
     const char *p = bytes;
     while (length) {
@@ -168,7 +168,11 @@ static bool write_file(const char *path, const void *bytes, size_t length) {
         p += written;
         length -= (size_t)written;
     }
-    return close(fd) == 0;
+    if (close(fd) != 0) {
+        unlink(path);
+        return false;
+    }
+    return true;
 }
 
 static void fail(struct capture *capture, const char *error) {
@@ -401,8 +405,8 @@ void capture_for_director(struct server *server, int64_t id, const struct captur
         capture->width = width;
         capture->height = height;
         const char *runtime = getenv("XDG_RUNTIME_DIR");
-        snprintf(capture->path, sizeof capture->path, "%s/proscenium-%d-capture-%lld.rgba",
-                 runtime ? runtime : "/tmp", getpid(), (long long)id);
+        snprintf(capture->path, sizeof capture->path, "%s/proscenium-%d-capture-%lld-XXXXXX.rgba",
+                 runtime && *runtime ? runtime : "/tmp", getpid(), (long long)id);
         if (!server_gl_current(server)) {
             fail(capture, "The capture could not be rendered.");
         } else if (gl_readback_supported() && captures->written_source) {

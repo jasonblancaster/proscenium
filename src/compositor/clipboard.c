@@ -31,9 +31,11 @@
 
 static const char *const TEXT_TYPES[] = {"text/plain;charset=utf-8", "text/plain;charset=UTF-8",
                                          "UTF8_STRING", "text/plain"};
-static const char *const SECRET_TYPES[] = {"x-kde-passwordManagerHint",
-                                           "application/x-kde-passwordManagerHint",
-                                           "application/x-keepassxc"};
+static const char *const SECRET_TYPES[] = {
+    "x-kde-passwordManagerHint", "application/x-kde-passwordManagerHint",
+    "application/x-keepassxc",   "application/x-1password",
+    "x-1password-password",      "application/x-bitwarden",
+};
 
 struct clipboard {
     struct server *server;
@@ -250,17 +252,34 @@ void clipboard_set_text(struct server *server, const char *text, size_t length) 
 
 bool clipboard_set_file(struct server *server, const char *mime, const char *path,
                         struct protocol_error *error) {
-    /* Only files in the runtime directory, which the director writes for this. */
+    /* Only direct proscenium-clipboard-* files in the runtime directory. */
     const char *runtime = getenv("XDG_RUNTIME_DIR");
-    size_t prefix = runtime ? strlen(runtime) : 0;
-    if (!prefix || strncmp(path, runtime, prefix) || path[prefix] != '/' || strstr(path, "/.."))
+    if (!runtime || !*runtime)
         return protocol_fail(error, "set-clipboard takes files in the runtime directory.");
     if (!*mime || strlen(mime) > 255 || strchr(mime, '\n'))
         return protocol_fail(error, "set-clipboard requires a mime type.");
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const char *slash = strrchr(path, '/');
+    if (!slash || strncmp(slash + 1, "proscenium-clipboard-", 21) != 0 ||
+        strchr(slash + 1, '/') != NULL)
+        return protocol_fail(error, "set-clipboard takes staged clipboard files only.");
+    char *real_runtime = realpath(runtime, NULL);
+    char *dir_part = xstrndup(path, (size_t)(slash - path));
+    char *real_dir = dir_part[0] ? realpath(dir_part, NULL) : NULL;
+    free(dir_part);
+    bool in_runtime = real_runtime && real_dir && !strcmp(real_runtime, real_dir);
+    free(real_runtime);
+    free(real_dir);
+    if (!in_runtime)
+        return protocol_fail(error, "set-clipboard takes files in the runtime directory.");
+    int dirfd = open(runtime, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) return protocol_fail(error, "set-clipboard could not open the runtime directory.");
+    const char *name = slash + 1;
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat info;
-    if (fd < 0 || fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size > FILE_LIMIT) {
+    if (fd < 0 || fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != geteuid() || info.st_size < 0 || info.st_size > FILE_LIMIT) {
         if (fd >= 0) close(fd);
+        close(dirfd);
         return protocol_fail(error, "set-clipboard could not read the file.");
     }
     size_t length = (size_t)info.st_size, done = 0;
@@ -271,7 +290,8 @@ bool clipboard_set_file(struct server *server, const char *mime, const char *pat
         if (count > 0) done += (size_t)count;
     }
     close(fd);
-    unlink(path);
+    unlinkat(dirfd, name, 0);
+    close(dirfd);
     if (done < length) {
         free(data);
         return protocol_fail(error, "set-clipboard could not read the file.");

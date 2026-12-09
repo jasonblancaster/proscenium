@@ -4,6 +4,7 @@
 
 #define ID_MAX 64
 #define SOURCE_MAX 65536
+#define SHADERS_MAX 256
 
 /* Names the preludes declare themselves. */
 static const char *const PRELUDE_NAMES[] = {
@@ -460,6 +461,10 @@ bool shaders_define(struct shaders *shaders, const struct json_value *op, struct
                                  id->string.chars);
         *out = existing;
         return true;
+    }
+    if (shaders->list.length >= SHADERS_MAX) {
+        shader_free(shader);
+        return protocol_fail(error, "Too many shaders defined (limit %d).", SHADERS_MAX);
     }
     *(struct shader **)vec_push(&shaders->list) = shader;
     *out = shader;

@@ -2113,7 +2113,7 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
         };
         this.peerNodes.set(p.id, entry);
       }
-      const col = p.color || "#0ea5e9";
+      const col = /^#[0-9a-fA-F]{3,8}$/.test(p.color || "") ? p.color : "#0ea5e9";
       if (entry.color !== col) {
         entry.color = col;
         entry.el.style.setProperty("--peer-col", col);
@@ -3689,17 +3689,17 @@ export class ProsceniumRemoteElement extends BaseHTMLElement {
     if (sample.session.sizeLocked) {
       sessionParts.push("size locked");
     }
-    const up = sample.totals.uptimeSeconds
-      ? ` <span class="dim">· ${formatDuration(sample.totals.uptimeSeconds)}</span>`
-      : "";
-    q("session").innerHTML = `${sessionParts.join(' <span class="dim">·</span> ')}${up}`;
+    const sessionEl = q("session");
+    sessionEl.textContent = sessionParts.join(" · ")
+      + (sample.totals.uptimeSeconds ? ` · ${formatDuration(sample.totals.uptimeSeconds)}` : "");
 
     if (sample.config) {
       const cfg = sample.config;
       const hw = /vaapi|nvenc|v4l2m2m|qsv|vulkan|videotoolbox/.test(cfg.encoder);
       const modeLabel = hw ? (cfg.zeroCopy ? "hw · zero-copy" : "hw") : "sw";
-      q("encoder").innerHTML = `${cfg.encoder} <span class="dim">(${modeLabel})</span>`;
-      q("codec").innerHTML = describeCodec(cfg.codec);
+      q("encoder").textContent = `${cfg.encoder} (${modeLabel})`;
+      const codecEl = q("codec");
+      codecEl.textContent = describeCodec(cfg.codec).replace(/<[^>]*>/g, "");
       const rect = this.canvasEl.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       q("size").textContent =

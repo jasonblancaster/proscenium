@@ -15,6 +15,7 @@
 #include "core/util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -1249,6 +1250,16 @@ bool media_decode_image_at(const char *path, int size, int floor, struct media_p
     *pixels = (struct media_pixels){0};
     *width = *height = 0;
     *error = NULL;
+    /* Refuse FIFOs, devices and oversized files so the media worker cannot stall. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_size > (off_t)(64 * 1024 * 1024)) {
+        if (fd >= 0) close(fd);
+        *error = xstrdup("not a regular image file");
+        return false;
+    }
+    close(fd);
     int natural_width = 0, natural_height = 0;
     GdkPixbufFormat *format = gdk_pixbuf_get_file_info(path, &natural_width, &natural_height);
     if (!format) {

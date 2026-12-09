@@ -77,7 +77,9 @@ static void request_page_frames(struct stage_page *stage_page) {
     struct server *server = stage_page->server;
     struct output *output;
     wl_list_for_each(output, &server->outputs, link) {
-        if (!stage_page->outputs || (stage_page->outputs & (1u << output->index)))
+        if (!stage_page->outputs ||
+            (output->index >= 0 && output->index < 32 &&
+             (stage_page->outputs & (1u << output->index))))
             output_request_frame(output);
     }
 }
@@ -331,7 +333,9 @@ void web_prepare(struct server *server, struct output *output) {
             destroy_page(server, stage_page);
             continue;
         }
-        if (stage_page->outputs && !(stage_page->outputs & (1u << output->index))) continue;
+        if (stage_page->outputs && output->index >= 0 && output->index < 32 &&
+            !(stage_page->outputs & (1u << output->index)))
+            continue;
         struct box damage;
         if (!web_page_prepare(stage_page->page, &damage)) continue;
         /* A frame with another number shows where its node was with that number. */
@@ -359,6 +363,7 @@ void web_prepare(struct server *server, struct output *output) {
 }
 
 void web_sync_presence(struct server *server, struct output *output) {
+    if (output->index < 0 || output->index >= 32) return;
     struct stage_page *stage_page;
     wl_list_for_each(stage_page, &server->pages, link) {
         uint32_t bit = 1u << output->index;
@@ -375,6 +380,7 @@ void web_sync_presence(struct server *server, struct output *output) {
 }
 
 void web_output_removed(struct server *server, struct output *output) {
+    if (output->index < 0 || output->index >= 32) return;
     struct stage_page *stage_page;
     wl_list_for_each(stage_page, &server->pages, link) {
         stage_page->outputs &= ~(1u << output->index);
@@ -389,6 +395,7 @@ void web_finish(struct server *server) {
         /* Nothing may reach a page after this, keys still held included. */
         if (server->seat_state.focused_page == stage_page->page) focus_page(server, NULL);
         if (server->input) input_forget_page(server, stage_page->page);
+        if (stage_page->settle_timer) wl_event_source_remove(stage_page->settle_timer);
         if (stage_page->node) stage_page->node->web_page = NULL;
         wl_list_remove(&stage_page->link);
         web_page_close(stage_page->page);

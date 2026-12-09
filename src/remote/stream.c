@@ -80,9 +80,11 @@
 #include "remote-page.h"
 
 #define MAX_CLIENTS 16
-/* Longest HTTP request head, and largest message a viewer may send. */
+/* Longest HTTP request head, largest viewer message, and output/event queue caps. */
 #define MAX_REQUEST 16384
 #define MAX_MESSAGE 65536
+#define MAX_CLIENT_OUT (4 * 1024 * 1024)
+#define MAX_STREAM_EVENTS 256
 /* Unsent bytes the kernel may hold per viewer: more would add latency the backlog check cannot see. */
 #define UNSENT_LIMIT (64 * 1024)
 /* Shortest time between keyframes asked for by viewers that fell behind. */
@@ -172,6 +174,7 @@ struct client {
     double wanted_scale;
     bool wants_resize;
     double last_input_at;
+    double connected_at;
     double last_rx;
     /* Multiplayer presence & viewer posture/keyboard state. */
     char name[32];
@@ -273,7 +276,11 @@ struct stream {
 
     /* The thread's own. */
     struct client clients[MAX_CLIENTS];
-    int client_count, viewers, active_viewers;
+    int client_count, viewers;
+    _Atomic int active_viewers;
+    bool loopback_only;
+    int auth_failures;
+    double auth_blocked_until;
     int effective_max_w, effective_max_h, effective_fps, effective_bitrate;
     uint32_t next_client_id;
     uint32_t controller_id;
@@ -336,6 +343,12 @@ static struct hw_pool *hw_pool_unref_locked(struct hw_pool *pool) {
 
 static void post(struct stream *stream, const struct stream_event *event) {
     pthread_mutex_lock(&stream->lock);
+    if (stream->event_count >= MAX_STREAM_EVENTS && event->type != STREAM_EVENT_RELEASE) {
+        pthread_mutex_unlock(&stream->lock);
+        free(event->text);
+        free(event->peers);
+        return;
+    }
     if (stream->event_count == stream->event_capacity) {
         stream->event_capacity = MAX(16, stream->event_capacity * 2);
         stream->events = xrealloc(stream->events, stream->event_capacity * sizeof *stream->events);
@@ -556,6 +569,9 @@ static bool header(const char *head, const char *name, char *out, size_t size) {
         if (!end) return false;
         while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
         size_t length = MIN((size_t)(end - value), size - 1);
+        for (size_t i = 0; i < length; i++) {
+            if (value[i] == '\r' || value[i] == '\n' || value[i] == '\0') return false;
+        }
         memcpy(out, value, length);
         out[length] = '\0';
         return true;
@@ -573,9 +589,20 @@ static bool contains_token(const char *list, const char *token) {
     return false;
 }
 
-static bool origin_allowed(const struct stream *stream, const char *origin) {
+static bool origin_matches_host(const char *origin, const char *host) {
+    if (!origin || !*origin || !host || !*host) return false;
+    const char *rest = NULL;
+    if (!strncasecmp(origin, "https://", 8)) rest = origin + 8;
+    else if (!strncasecmp(origin, "http://", 7)) rest = origin + 7;
+    else return false;
+    return strcasecmp(rest, host) == 0;
+}
+
+static bool origin_allowed(const struct stream *stream, const char *origin, const char *host) {
     if (!origin || !*origin) return true;
-    if (!stream->origins[0] || !strcmp(stream->origins, "*")) return true;
+    if (origin_matches_host(origin, host)) return true;
+    if (!stream->origins[0]) return false;
+    if (!strcmp(stream->origins, "*")) return true;
     size_t length = strlen(origin);
     const char *p = stream->origins;
     while (*p) {
@@ -591,26 +618,24 @@ static bool origin_allowed(const struct stream *stream, const char *origin) {
 }
 
 static void respond_http(const struct stream *stream, struct client *c, const char *origin,
-                         const char *status, const char *type, const char *extra_headers,
-                         const void *body, size_t length, bool head_only) {
+                         const char *host, const char *status, const char *type,
+                         const char *extra_headers, const void *body, size_t length,
+                         bool head_only) {
     struct strbuf head;
     strbuf_init(&head);
     strbuf_printf(&head, "HTTP/1.1 %s\r\n", status);
     if (type && *type) strbuf_printf(&head, "Content-Type: %s\r\n", type);
     strbuf_printf(&head, "Content-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n",
                   length);
-    if (!origin || !*origin) {
-        if (!stream->origins[0] || !strcmp(stream->origins, "*"))
-            strbuf_puts(&head, "Access-Control-Allow-Origin: *\r\n");
-    } else if (origin_allowed(stream, origin)) {
+    if (origin && *origin && origin_allowed(stream, origin, host)) {
         strbuf_printf(&head, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", origin);
+        strbuf_puts(&head,
+                    "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
+                    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+                    "Access-Control-Max-Age: 600\r\n");
     }
     if (extra_headers && *extra_headers) strbuf_puts(&head, extra_headers);
-    strbuf_puts(&head,
-                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-                "Access-Control-Allow-Private-Network: true\r\n"
-                "Access-Control-Max-Age: 600\r\n\r\n");
+    strbuf_puts(&head, "\r\n");
     bytes_append(&c->out, head.data, head.length);
     strbuf_finish(&head);
     if (length && !head_only) bytes_append(&c->out, body, length);
@@ -618,13 +643,16 @@ static void respond_http(const struct stream *stream, struct client *c, const ch
 }
 
 static void respond_cors(const struct stream *stream, struct client *c, const char *origin,
-                         const char *status, const char *type, const void *body, size_t length) {
-    respond_http(stream, c, origin, status, type, NULL, body, length, false);
+                         const char *host, const char *status, const char *type, const void *body,
+                         size_t length) {
+    respond_http(stream, c, origin, host, status, type, NULL, body, length, false);
 }
 
 static bool token_matches(const char *expected, const char *got) {
-    size_t len = strlen(expected);
-    return strlen(got) == len && CRYPTO_memcmp(expected, got, len) == 0;
+    unsigned char h_expected[SHA256_DIGEST_LENGTH], h_got[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char *)expected, strlen(expected), h_expected);
+    SHA256((const unsigned char *)got, strlen(got), h_got);
+    return CRYPTO_memcmp(h_expected, h_got, SHA256_DIGEST_LENGTH) == 0;
 }
 
 static int hex_digit(char c) {
@@ -1039,7 +1067,7 @@ static void upgraded(struct stream *stream, struct client *c) {
 }
 
 static void handle_info(struct stream *stream, struct client *c, const char *origin,
-                        bool authorized) {
+                        const char *host, bool authorized) {
     struct strbuf out;
     strbuf_init(&out);
     struct json_writer w;
@@ -1096,7 +1124,7 @@ static void handle_info(struct stream *stream, struct client *c, const char *ori
         json_object_end(&w);
     }
     json_object_end(&w);
-    respond_cors(stream, c, origin, "200 OK", "application/json; charset=utf-8", out.data,
+    respond_cors(stream, c, origin, host, "200 OK", "application/json; charset=utf-8", out.data,
                  out.length);
     strbuf_finish(&out);
 }
@@ -1117,7 +1145,7 @@ static void put_html(struct strbuf *out, const char *text) {
 
 /* The viewer page, with its name for each @NAME@ and its identity's version for each @ICON@. */
 static void respond_page(struct stream *stream, struct client *c, const char *origin,
-                         bool head_only) {
+                         const char *host, bool head_only) {
     char name[STREAM_NAME_BYTES];
     pthread_mutex_lock(&stream->lock);
     memcpy(name, stream->name, sizeof name);
@@ -1138,14 +1166,18 @@ static void respond_page(struct stream *stream, struct client *c, const char *or
         }
     }
     strbuf_puts(&page, from);
-    respond_http(stream, c, origin, "200 OK", "text/html; charset=utf-8", NULL, page.data,
-                 page.length, head_only);
+    respond_http(
+        stream, c, origin, host, "200 OK", "text/html; charset=utf-8",
+        "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; "
+        "img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'\r\n",
+        page.data, page.length, head_only);
     strbuf_finish(&page);
 }
 
 /* The web manifest: the page's names, and each icon as it is and as a maskable one. */
 static void respond_manifest(struct stream *stream, struct client *c, const char *origin,
-                             bool head_only) {
+                             const char *host, bool head_only) {
     char name[STREAM_NAME_BYTES], short_name[STREAM_NAME_BYTES];
     int sizes[2] = {192, 512};
     pthread_mutex_lock(&stream->lock);
@@ -1178,14 +1210,14 @@ static void respond_manifest(struct stream *stream, struct client *c, const char
                       i % 2 ? "maskable" : "any");
     }
     strbuf_puts(&out, "]}");
-    respond_http(stream, c, origin, "200 OK", "application/manifest+json; charset=utf-8", NULL,
-                 out.data, out.length, head_only);
+    respond_http(stream, c, origin, host, "200 OK", "application/manifest+json; charset=utf-8",
+                 NULL, out.data, out.length, head_only);
     strbuf_finish(&out);
 }
 
 /* The page's small icon or its LARGE one: the director's, or Proscenium's. */
-static void respond_icon(struct stream *stream, struct client *c, const char *origin, bool large,
-                         bool head_only) {
+static void respond_icon(struct stream *stream, struct client *c, const char *origin,
+                         const char *host, bool large, bool head_only) {
     const void *png = large ? remote_icon_512_png : remote_icon_192_png;
     size_t length = large ? sizeof remote_icon_512_png - 1 : sizeof remote_icon_192_png - 1;
     /* The lock keeps a director's icon while its bytes are copied. */
@@ -1195,41 +1227,72 @@ static void respond_icon(struct stream *stream, struct client *c, const char *or
         png = icon->data;
         length = icon->length;
     }
-    respond_http(stream, c, origin, "200 OK", "image/png", NULL, png, length, head_only);
+    respond_http(stream, c, origin, host, "200 OK", "image/png", NULL, png, length, head_only);
     pthread_mutex_unlock(&stream->lock);
+}
+
+static bool check_auth_with_limit(struct stream *stream, const char *head, const char *query,
+                                  char *ws_proto, size_t ws_proto_size, bool *rate_limited) {
+    *rate_limited = false;
+    if (!stream->token[0]) return request_authorized(stream, head, query, ws_proto, ws_proto_size);
+    double now = now_seconds();
+    if (now < stream->auth_blocked_until) {
+        *rate_limited = true;
+        return false;
+    }
+    if (request_authorized(stream, head, query, ws_proto, ws_proto_size)) {
+        stream->auth_failures = 0;
+        stream->auth_blocked_until = 0;
+        return true;
+    }
+    stream->auth_failures++;
+    if (stream->auth_failures >= 10) {
+        double delay = MIN(300.0, 15.0 * (1 << MIN(stream->auth_failures - 10, 4)));
+        stream->auth_blocked_until = now + delay;
+    }
+    return false;
 }
 
 static void handle_request(struct stream *stream, struct client *c, char *head) {
     char method[16], raw_path[1024];
     if (sscanf(head, "%15s %1023s", method, raw_path) != 2) {
-        respond_cors(stream, c, NULL, "400 Bad Request", "text/plain", "", 0);
+        respond_cors(stream, c, NULL, NULL, "400 Bad Request", "text/plain", "", 0);
         return;
     }
-    char origin[256] = "";
+    char origin[256] = "", host[256] = "";
     header(head, "Origin", origin, sizeof origin);
+    header(head, "Host", host, sizeof host);
     if (!strcmp(method, "OPTIONS")) {
-        if (origin[0] && !origin_allowed(stream, origin)) {
-            respond_cors(stream, c, origin, "403 Forbidden", "text/plain", "", 0);
+        if (origin[0] && !origin_allowed(stream, origin, host)) {
+            respond_cors(stream, c, origin, host, "403 Forbidden", "text/plain", "", 0);
             return;
         }
-        respond_cors(stream, c, origin, "204 No Content", NULL, "", 0);
+        respond_cors(stream, c, origin, host, "204 No Content", NULL, "", 0);
         return;
     }
     bool head_only = !strcmp(method, "HEAD");
     if (strcmp(method, "GET") && !head_only) {
-        respond_cors(stream, c, origin, "405 Method Not Allowed", "text/plain", "", 0);
+        respond_cors(stream, c, origin, host, "405 Method Not Allowed", "text/plain", "", 0);
         return;
     }
     char *query = strchr(raw_path, '?');
     if (query) *query++ = '\0';
     if (!strcmp(raw_path, "/ws")) {
-        if (origin[0] && !origin_allowed(stream, origin)) {
-            respond_cors(stream, c, origin, "403 Forbidden", "text/plain", "", 0);
+        if (!stream->loopback_only && !c->ssl) {
+            respond_cors(stream, c, origin, host, "426 Upgrade Required", "text/plain",
+                         "TLS required", 12);
+            return;
+        }
+        if (origin[0] && !origin_allowed(stream, origin, host)) {
+            respond_cors(stream, c, origin, host, "403 Forbidden", "text/plain", "", 0);
             return;
         }
         char ws_proto[64] = "";
-        if (!request_authorized(stream, head, query, ws_proto, sizeof ws_proto)) {
-            respond_cors(stream, c, origin, "401 Unauthorized", "text/plain", "unauthorized", 12);
+        bool limited = false;
+        if (!check_auth_with_limit(stream, head, query, ws_proto, sizeof ws_proto, &limited)) {
+            respond_cors(stream, c, origin, host,
+                         limited ? "429 Too Many Requests" : "401 Unauthorized", "text/plain",
+                         limited ? "rate limited" : "unauthorized", limited ? 12 : 12);
             return;
         }
         char upgrade[64], connection[128], key[64];
@@ -1238,7 +1301,7 @@ static void handle_request(struct stream *stream, struct client *c, char *head) 
             !header(head, "Connection", connection, sizeof connection) ||
             !contains_token(connection, "upgrade") ||
             !header(head, "Sec-WebSocket-Key", key, sizeof key)) {
-            respond_cors(stream, c, origin, "400 Bad Request", "text/plain", "", 0);
+            respond_cors(stream, c, origin, host, "400 Bad Request", "text/plain", "", 0);
             return;
         }
         char joined[128];
@@ -1265,38 +1328,50 @@ static void handle_request(struct stream *stream, struct client *c, char *head) 
         return;
     }
     if (!strcmp(raw_path, "/api/info")) {
-        if (origin[0] && !origin_allowed(stream, origin)) {
-            respond_cors(stream, c, origin, "403 Forbidden", "text/plain", "", 0);
+        if (!stream->loopback_only && !c->ssl) {
+            respond_cors(stream, c, origin, host, "426 Upgrade Required", "text/plain",
+                         "TLS required", 12);
             return;
         }
-        handle_info(stream, c, origin, request_authorized(stream, head, query, NULL, 0));
+        if (origin[0] && !origin_allowed(stream, origin, host)) {
+            respond_cors(stream, c, origin, host, "403 Forbidden", "text/plain", "", 0);
+            return;
+        }
+        bool limited = false;
+        bool authed = check_auth_with_limit(stream, head, query, NULL, 0, &limited);
+        if (limited) {
+            respond_cors(stream, c, origin, host, "429 Too Many Requests", "text/plain",
+                         "rate limited", 12);
+            return;
+        }
+        handle_info(stream, c, origin, host, authed);
         return;
     }
     if (!strcmp(raw_path, "/") || !strcmp(raw_path, "/index.html")) {
-        respond_page(stream, c, origin, head_only);
+        respond_page(stream, c, origin, host, head_only);
         return;
     }
     if (!strcmp(raw_path, "/remote.js") || !strcmp(raw_path, "/embed.js")) {
-        respond_http(stream, c, origin, "200 OK", "application/javascript; charset=utf-8", NULL,
-                     remote_client_js, sizeof remote_client_js - 1, head_only);
+        respond_http(stream, c, origin, host, "200 OK", "application/javascript; charset=utf-8",
+                     NULL, remote_client_js, sizeof remote_client_js - 1, head_only);
         return;
     }
     if (!strcmp(raw_path, "/manifest.webmanifest")) {
-        respond_manifest(stream, c, origin, head_only);
+        respond_manifest(stream, c, origin, host, head_only);
         return;
     }
     if (!strcmp(raw_path, "/sw.js")) {
-        respond_http(stream, c, origin, "200 OK", "application/javascript; charset=utf-8",
+        respond_http(stream, c, origin, host, "200 OK", "application/javascript; charset=utf-8",
                      "Service-Worker-Allowed: /\r\n", service_worker_js,
                      sizeof service_worker_js - 1, head_only);
         return;
     }
     bool small = !strcmp(raw_path, "/icon-192.png") || !strcmp(raw_path, "/apple-touch-icon.png");
     if (small || !strcmp(raw_path, "/icon-512.png")) {
-        respond_icon(stream, c, origin, !small, head_only);
+        respond_icon(stream, c, origin, host, !small, head_only);
         return;
     }
-    respond_cors(stream, c, origin, "404 Not Found", "text/plain", "", 0);
+    respond_cors(stream, c, origin, host, "404 Not Found", "text/plain", "", 0);
 }
 
 static float read_float(const uint8_t *p) {
@@ -1559,10 +1634,20 @@ static void handle_control(struct stream *stream, struct client *c, const uint8_
             c->name[len] = '\0';
         }
         const struct json_value *cv = json_given(doc.root, "color");
-        if (cv && cv->type == JSON_STRING && cv->string.length >= 4 &&
-            cv->string.length < sizeof c->color && cv->string.chars[0] == '#') {
-            memcpy(c->color, cv->string.chars, cv->string.length);
-            c->color[cv->string.length] = '\0';
+        if (cv && cv->type == JSON_STRING && (cv->string.length == 4 || cv->string.length == 7 ||
+                                              cv->string.length == 9) &&
+            cv->string.chars[0] == '#') {
+            bool hex_ok = true;
+            for (size_t i = 1; i < cv->string.length; i++) {
+                if (hex_digit(cv->string.chars[i]) < 0) {
+                    hex_ok = false;
+                    break;
+                }
+            }
+            if (hex_ok) {
+                memcpy(c->color, cv->string.chars, cv->string.length);
+                c->color[cv->string.length] = '\0';
+            }
         }
         broadcast_peers(stream, true);
     } else if (json_is_string(type, "viewer")) {
@@ -1631,6 +1716,7 @@ static void read_messages(struct stream *stream, struct client *c) {
         size_t available = bytes_pending(&c->in);
         if (available < 2) return;
         uint8_t opcode = p[0] & 0x0f;
+        bool fin = (p[0] & 0x80) != 0;
         bool masked = p[1] & 0x80;
         uint64_t length = p[1] & 0x7f;
         size_t head = 2;
@@ -1644,16 +1730,17 @@ static void read_messages(struct stream *stream, struct client *c) {
             for (int i = 0; i < 8; i++) length = length << 8 | p[2 + i];
             head = 10;
         }
-        /* Viewers mask what they send, and send nothing large. */
-        if (!masked || length > MAX_MESSAGE) {
+        /* Viewers mask what they send, control frames obey RFC 6455 <= 125 bytes. */
+        if (!masked || length > MAX_MESSAGE || (opcode >= 0x8 && (!fin || length > 125))) {
             c->dead = true;
             return;
         }
         if (available < head + 4 + length) return;
-        uint8_t stack_buf[4096];
-        uint8_t *message = length <= sizeof stack_buf ? stack_buf : xmalloc((size_t)length);
+        uint8_t stack_buf[4097];
+        uint8_t *message = length < sizeof stack_buf ? stack_buf : xmalloc((size_t)length + 1);
         const uint8_t *mask = p + head;
         for (size_t i = 0; i < length; i++) message[i] = p[head + 4 + i] ^ mask[i & 3];
+        message[length] = '\0';
         bytes_consume(&c->in, head + 4 + (size_t)length);
         switch (opcode) {
         case 0x1: handle_control(stream, c, message, (size_t)length); break;
@@ -1675,6 +1762,10 @@ static void read_messages(struct stream *stream, struct client *c) {
         default: break;
         }
         if (message != stack_buf) free(message);
+        if (bytes_pending(&c->out) > MAX_CLIENT_OUT) {
+            c->dead = true;
+            return;
+        }
     }
 }
 
@@ -1762,9 +1853,11 @@ static void accept_clients(struct stream *stream) {
         int timeout_ms = 10000;
         setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms, sizeof timeout_ms);
 #endif
+        double now_accept = now_seconds();
         stream->clients[stream->client_count++] = (struct client){
             .fd = fd,
-            .last_rx = now_seconds(),
+            .connected_at = now_accept,
+            .last_rx = now_accept,
         };
     }
 }
@@ -2566,7 +2659,7 @@ static void *run(void *data) {
             short revents = fds[2 + i].revents;
             if (revents & (POLLIN | POLLHUP | POLLERR)) client_readable(stream, c);
             /* A TLS read that waited for the socket to drain may go on now too. */
-            if ((revents & POLLOUT) && c->read_wants_write) {
+            if (!c->dead && (revents & POLLOUT) && c->read_wants_write) {
                 c->read_wants_write = false;
                 client_readable(stream, c);
             }
@@ -2598,7 +2691,13 @@ static void *run(void *data) {
         double now = now_seconds();
         for (int i = 0; i < stream->client_count; i++) {
             struct client *c = &stream->clients[i];
-            double limit = c->state == CLIENT_SOCKET ? 15.0 : 30.0;
+            if (!c->dead && bytes_pending(&c->out) > MAX_CLIENT_OUT) {
+                c->dead = true;
+            }
+            if (!c->dead && c->state != CLIENT_SOCKET && now - c->connected_at > 10.0) {
+                c->dead = true;
+            }
+            double limit = c->state == CLIENT_SOCKET ? 15.0 : 10.0;
             if (!c->dead && now - c->last_rx > limit) {
                 wlr_log(WLR_INFO, "remote: dropping unresponsive client after %.0fs",
                         now - c->last_rx);
@@ -2686,11 +2785,25 @@ static void log_addresses(int port) {
     freeifaddrs(list);
 }
 
+static bool is_loopback_address(const char *address) {
+    if (!address || !*address) return false;
+    return !strcmp(address, "127.0.0.1") || !strcmp(address, "::1") ||
+           !strcasecmp(address, "localhost");
+}
+
 struct stream *stream_create(const struct stream_options *options) {
+    bool loopback = is_loopback_address(options->address);
+    if (!loopback && (!options->token || !*options->token)) {
+        wlr_log(WLR_ERROR,
+                "remote: refusing non-loopback bind (%s) without PROSCENIUM_REMOTE_TOKEN",
+                options->address && *options->address ? options->address : "0.0.0.0");
+        return NULL;
+    }
     int fd = listen_on(options->address, options->port);
     if (fd < 0) return NULL;
     struct stream *stream = xcalloc(1, sizeof *stream);
     stream->listen_fd = fd;
+    stream->loopback_only = loopback;
     stream->port = options->port;
     stream->bitrate = options->bitrate;
     stream->fps = CLAMP(options->fps > 0 ? options->fps : 60, 1, 240);
@@ -2717,6 +2830,16 @@ struct stream *stream_create(const struct stream_options *options) {
     stream->wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->event_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     stream->tls = make_tls(options);
+    if (!loopback && !stream->tls) {
+        wlr_log(WLR_ERROR, "remote: refusing non-loopback bind without TLS");
+        if (stream->wake_fd >= 0) close(stream->wake_fd);
+        if (stream->event_fd >= 0) close(stream->event_fd);
+        close(fd);
+        pthread_mutex_destroy(&stream->hw_lock);
+        pthread_mutex_destroy(&stream->lock);
+        free(stream);
+        return NULL;
+    }
     if (stream->wake_fd < 0 || stream->event_fd < 0 ||
         pthread_create(&stream->thread, NULL, run, stream) != 0) {
         wlr_log(WLR_ERROR, "remote: cannot start its thread");

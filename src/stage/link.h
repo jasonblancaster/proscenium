@@ -24,6 +24,7 @@ struct node;
 struct link *link_create(struct server *server, const char *path);
 void link_destroy(struct link *link);
 const char *link_path(struct link *link);
+void link_set_token(struct link *link, const char *token);
 
 /* A message for the director under construction: an object whose "type" is set. */
 struct message {

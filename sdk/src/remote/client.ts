@@ -365,7 +365,7 @@ export class ProsceniumRemote extends EventTarget {
     }
 
     const resolved = resolveRemoteUrls(this.src, this.token);
-    this.lastWsUrl = resolved.wsUrl;
+    this.lastWsUrl = resolved.wsUrl.split("?")[0] ?? resolved.wsUrl;
     this.hasFrameThisConnection = false;
     this.connectStartedAt = performance.now();
     this.setState("connecting", undefined, { attempt: this.reconnectAttempt });

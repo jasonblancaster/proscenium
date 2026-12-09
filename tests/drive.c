@@ -50,6 +50,7 @@ static struct xkb_keymap *keymap;
 static struct xkb_state *state;
 static int extent_width = 1280, extent_height = 720;
 static double pointer_x, pointer_y;
+static bool allow_spawn;
 
 static uint32_t now_ms(void) {
     struct timespec ts;
@@ -213,6 +214,10 @@ static bool run(char *line) {
         return true;
     }
     if (!strncmp(line, "spawn ", 6)) {
+        if (!allow_spawn) {
+            fprintf(stderr, "drive: spawn is disabled (pass --allow-spawn to enable)\n");
+            return false;
+        }
         line[strcspn(line, "\n")] = '\0';
         char *argv[] = {"/bin/sh", "-c", line + 6, NULL};
         pid_t pid;
@@ -327,7 +332,15 @@ static bool run(char *line) {
     return true;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--allow-spawn")) {
+            allow_spawn = true;
+        } else {
+            fprintf(stderr, "drive: unknown option %s\n", argv[i]);
+            return 1;
+        }
+    }
     display = wl_display_connect(NULL);
     if (!display) {
         fprintf(stderr, "drive: no Wayland display\n");
@@ -347,6 +360,14 @@ int main(void) {
     char line[4096];
     int status = 0;
     while (fgets(line, sizeof line, stdin)) {
+        size_t len = strlen(line);
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF) {}
+            fprintf(stderr, "drive: input line exceeds %zu bytes\n", sizeof(line) - 1);
+            status = 1;
+            continue;
+        }
         if (!run(line)) status = 1;
         fflush(stdout);
     }

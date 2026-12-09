@@ -7,6 +7,7 @@
 
 #define MAX_DEPTH 16
 #define MAX_VALUES 1000000
+#define MAX_OBJECT_KEYS 4096
 #define MAX_STRING_BYTES (8u << 20)
 
 /* Values live in chunks freed together with their document. */
@@ -225,8 +226,11 @@ static bool parse_number(struct parser *p, struct json_value *out) {
         if (peek(p) == '+' || peek(p) == '-') p->position++;
         size_t exponent = p->position;
         if (!digits(p)) return false;
-        if (atoi(p->text + exponent) > 308 || p->position - exponent > 3)
-            return fail(p, "JSON exponent is out of range.");
+        size_t exp_len = p->position - exponent;
+        if (exp_len > 3) return fail(p, "JSON exponent is out of range.");
+        int exp_val = 0;
+        for (size_t i = 0; i < exp_len; i++) exp_val = exp_val * 10 + (p->text[exponent + i] - '0');
+        if (exp_val > 308) return fail(p, "JSON exponent is out of range.");
     }
     char buffer[128];
     size_t length = p->position - start;
@@ -293,6 +297,8 @@ static bool parse_object(struct parser *p, struct json_value *out, int depth) {
         return true;
     }
     while (true) {
+        if (p->members.length - mark >= MAX_OBJECT_KEYS)
+            return fail(p, "JSON object has too many keys.");
         struct json_member member = {0};
         if (!parse_string(p, &member.key)) return false;
         for (size_t i = mark; i < p->members.length; i++) {

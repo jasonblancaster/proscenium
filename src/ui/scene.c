@@ -1429,6 +1429,19 @@ bool scene_update(struct scene *scene, int64_t id, const struct json_value *prop
     return apply_props(scene, node, props, time, false, error);
 }
 
+#define MAX_SCENE_DEPTH 128
+
+static int subtree_depth(const struct node *node, int limit) {
+    if (limit <= 0) return 1;
+    int deepest = 0;
+    NODE_FOR_CHILDREN(node, child) {
+        int d = 1 + subtree_depth(child, limit - 1);
+        if (d > deepest) deepest = d;
+        if (deepest >= limit) return deepest;
+    }
+    return deepest;
+}
+
 bool scene_insert(struct scene *scene, int64_t parent_id, int64_t id, int64_t before_id,
                   struct protocol_error *error) {
     struct node *parent = scene_node(scene, parent_id);
@@ -1439,10 +1452,16 @@ bool scene_insert(struct scene *scene, int64_t parent_id, int64_t id, int64_t be
         return protocol_fail(error, "Unknown node %lld.", (long long)id);
     if (before_id && !before)
         return protocol_fail(error, "Unknown node %lld.", (long long)before_id);
+    int depth = 0;
     for (struct node *ancestor = parent; ancestor; ancestor = ancestor->parent) {
         if (ancestor == node)
             return protocol_fail(error, "Node %lld cannot contain itself.", (long long)id);
+        depth++;
+        if (depth >= MAX_SCENE_DEPTH)
+            return protocol_fail(error, "Scene tree exceeds maximum depth %d.", MAX_SCENE_DEPTH);
     }
+    if (depth + 1 + subtree_depth(node, MAX_SCENE_DEPTH - depth) > MAX_SCENE_DEPTH)
+        return protocol_fail(error, "Scene tree exceeds maximum depth %d.", MAX_SCENE_DEPTH);
     if (before && before->parent != parent)
         return protocol_fail(error, "Node %lld is not a child of %lld.", (long long)before_id,
                              (long long)parent_id);

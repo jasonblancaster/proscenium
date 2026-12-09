@@ -95,6 +95,8 @@ struct web_page {
     char *src;
     double width, height, scale, revision;
     bool visible, loaded, failed, closed;
+    /* Cached once the helper establishes its frame transport for this page. */
+    bool mode_known, accelerated;
     /* The helper reads the number the page marks its frames with. */
     bool tagged;
     /* The props declared, and the props the page last received. */
@@ -370,8 +372,8 @@ static struct web_page *engine_page(struct engine *engine, int id) {
 /* A frame's damage within its buffer; damage the buffer cannot hold covers all of it. */
 static void clip_damage(struct web_buffer *b) {
     int *d = b->damage;
-    if (d[2] < 0 || d[3] < 0 || d[0] < 0 || d[1] < 0 || d[0] + d[2] > b->width ||
-        d[1] + d[3] > b->height) {
+    if (d[2] < 0 || d[3] < 0 || d[0] < 0 || d[1] < 0 || d[0] > b->width || d[1] > b->height ||
+        d[2] > b->width - d[0] || d[3] > b->height - d[1]) {
         d[0] = d[1] = 0;
         d[2] = b->width;
         d[3] = b->height;
@@ -430,8 +432,8 @@ static int receive_frames(struct engine *engine) {
         }
         struct web_buffer *b = &frame.buffer;
         if (size != sizeof *b || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-            b->planes != count || count < 1 || b->layer < 0 || b->layer > 1 || b->width < 1 ||
-            b->height < 1 || b->width > WEB_MAX_SIDE || b->height > WEB_MAX_SIDE) {
+            b->planes != count || count < 1 || b->token <= 0 || b->layer < 0 || b->layer > 1 ||
+            b->width < 1 || b->height < 1 || b->width > WEB_MAX_SIDE || b->height > WEB_MAX_SIDE) {
             for (int p = 0; p < count; p++) close(frame.fds[p]);
             set_error("Invalid browser DMA-BUF packet");
             return -1;
@@ -525,8 +527,6 @@ static bool send_command(struct web_page *page, int op, int a, int b, int c, int
 static void post_props(struct web_page *page) {
     if (!page->props || !page->loaded) return;
     if (page->posted && !strcmp(page->posted, page->props)) return;
-    free(page->posted);
-    page->posted = xstrdup(page->props);
     struct strbuf script;
     strbuf_init(&script);
     strbuf_puts(&script, "dispatchEvent(new CustomEvent('proscenium-message',"
@@ -535,7 +535,10 @@ static void post_props(struct web_page *page) {
     json_writer_init(&writer, &script);
     json_string(&writer, page->props);
     strbuf_puts(&script, ")}}))");
-    send_command(page, WEB_EVAL, 0, 0, 0, 0, 0, script.data);
+    if (send_command(page, WEB_EVAL, 0, 0, 0, 0, 0, script.data)) {
+        free(page->posted);
+        page->posted = xstrdup(page->props);
+    }
     strbuf_finish(&script);
 }
 
@@ -820,7 +823,7 @@ static bool import_frame(struct web_page *page, struct frame *frame, GLint *bind
     struct import *slot = NULL;
     for (int i = 0; i < IMPORTS && !slot; i++)
         if (!layer->imports[i].texture) slot = &layer->imports[i];
-    if (!slot) slot = &layer->imports[frame->buffer.token % IMPORTS];
+    if (!slot) slot = &layer->imports[(uint32_t)frame->buffer.token % IMPORTS];
     if (slot->texture && (GLuint)*binding == slot->texture) *binding = 0;
     delete_import(slot);
     slot->display = eglGetCurrentDisplay();
@@ -914,9 +917,16 @@ static int prepare_bitmap(struct web_page *page, int rect[4]) {
         return -1;
     }
     if (web_lock(shared, 1)) return 0;
-    if (shared->width <= 0 || shared->height <= 0) {
+    int sw = shared->width, sh = shared->height;
+    int sx = shared->x, sy = shared->y, sright = shared->right, sbottom = shared->bottom;
+    if (sw <= 0 || sh <= 0) {
         pthread_mutex_unlock(&shared->mutex);
         return 0;
+    }
+    if (sw > WEB_MAX_SIDE || sh > WEB_MAX_SIDE || (size_t)sw * (size_t)sh * 4 > WEB_PIXELS) {
+        pthread_mutex_unlock(&shared->mutex);
+        set_error("Invalid browser bitmap dimensions (%dx%d)", sw, sh);
+        return -1;
     }
     GLint texture, alignment, row, buffer, skip_pixels, skip_rows;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
@@ -929,21 +939,33 @@ static int prepare_bitmap(struct web_page *page, int rect[4]) {
     glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, shared->width);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, sw);
     if (!page->bitmap) glGenTextures(1, &page->bitmap);
     glBindTexture(GL_TEXTURE_2D, page->bitmap);
-    int x = shared->x, y = shared->y, w = shared->right - x, h = shared->bottom - y;
-    if (page->texture_width != shared->width || page->texture_height != shared->height) {
-        page->texture_width = shared->width;
-        page->texture_height = shared->height;
+    int x = sx, y = sy, w = 0, h = 0;
+    bool full = page->texture_width != sw || page->texture_height != sh;
+    if (!full) {
+        if (sx < 0 || sy < 0 || sright <= sx || sbottom <= sy || sright > sw || sbottom > sh) {
+            x = 0;
+            y = 0;
+            w = sw;
+            h = sh;
+        } else {
+            w = sright - sx;
+            h = sbottom - sy;
+        }
+    }
+    if (full) {
+        page->texture_width = sw;
+        page->texture_height = sh;
         x = y = 0;
-        w = shared->width;
-        h = shared->height;
+        w = sw;
+        h = sh;
         set_texture_parameters();
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, shared->pixels);
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
-                        shared->pixels + ((size_t)y * shared->width + x) * 4);
+                        shared->pixels + ((size_t)y * (size_t)sw + (size_t)x) * 4);
     }
     __atomic_store_n(&shared->dirty, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&shared->mutex);
@@ -961,13 +983,19 @@ static int prepare_bitmap(struct web_page *page, int rect[4]) {
 }
 
 static bool page_dmabuf(const struct web_page *page) {
+    if (page->mode_known) return page->accelerated;
     return __atomic_load_n(&page->shared->accelerated, __ATOMIC_ACQUIRE);
 }
 
 bool web_page_prepare(struct web_page *page, struct box *damage) {
     if (page->closed || page->failed) return false;
+    bool dmabuf = page_dmabuf(page);
+    if (!page->mode_known && (dmabuf || page->bitmap || page->layers[0].front.texture)) {
+        page->mode_known = true;
+        page->accelerated = dmabuf;
+    }
     int rect[4];
-    int result = page_dmabuf(page) ? prepare_dmabuf(page, rect) : prepare_bitmap(page, rect);
+    int result = dmabuf ? prepare_dmabuf(page, rect) : prepare_bitmap(page, rect);
     if (result < 0) {
         if (page->engine && page->engine->failed) fail_engine_later(page->engine);
         else fail_page_later(page, error_text);
@@ -999,13 +1027,15 @@ int web_page_surfaces(const struct web_page *page, struct web_surface out[2]) {
         return 1;
     /* Bitmap pages blend their popups in; dma-buf popups come at the page's raster scale. */
     double scale = page->scale;
+    int px = CLAMP(__atomic_load_n(&page->shared->popup_x, __ATOMIC_ACQUIRE), -WEB_MAX_SIDE,
+                   WEB_MAX_SIDE);
+    int py = CLAMP(__atomic_load_n(&page->shared->popup_y, __ATOMIC_ACQUIRE), -WEB_MAX_SIDE,
+                   WEB_MAX_SIDE);
     out[1] = (struct web_surface){
         .texture = popup->texture,
         .texture_width = popup->buffer.width,
         .texture_height = popup->buffer.height,
-        .box = {__atomic_load_n(&page->shared->popup_x, __ATOMIC_ACQUIRE) / scale,
-                __atomic_load_n(&page->shared->popup_y, __ATOMIC_ACQUIRE) / scale,
-                popup->buffer.width / scale, popup->buffer.height / scale},
+        .box = {px / scale, py / scale, popup->buffer.width / scale, popup->buffer.height / scale},
     };
     return 2;
 }
@@ -1042,8 +1072,17 @@ void web_release_graphics(struct web *web) {
 
 /* Lifecycle. */
 
-static bool is_url(const char *src) {
-    return strstr(src, "://") || !strncmp(src, "data:", 5) || !strncmp(src, "about:", 6);
+static bool is_allowed_url(const char *src) {
+    return !strncmp(src, "https://", 8) || !strncmp(src, "http://", 7) ||
+           !strcmp(src, "about:blank");
+}
+
+static bool has_scheme_like(const char *src) {
+    if (!strncmp(src, "data:", 5) || !strncmp(src, "about:", 6) ||
+        !strncmp(src, "javascript:", 11) || !strncmp(src, "file:", 5) ||
+        !strncmp(src, "chrome:", 7) || !strncmp(src, "view-source:", 12))
+        return true;
+    return strstr(src, "://") != NULL;
 }
 
 /* NAME as a URL path segment. */
@@ -1063,15 +1102,28 @@ static bool resolve_src(const char *src, struct strbuf *config) {
         set_error("A web page needs a src");
         return false;
     }
-    if (is_url(src)) {
+    if (strpbrk(src, "\r\n")) {
+        set_error("Web page src cannot contain newlines");
+        return false;
+    }
+    if (is_allowed_url(src)) {
         strbuf_putc(config, '\n');
         strbuf_puts(config, src);
         return true;
+    }
+    if (has_scheme_like(src)) {
+        set_error("Unsupported URL scheme in web page src");
+        return false;
     }
     char *path = realpath(src, NULL);
     struct stat st;
     if (!path || stat(path, &st) < 0) {
         set_error("Cannot open %s: %s", src, strerror(errno));
+        free(path);
+        return false;
+    }
+    if (strpbrk(path, "\r\n")) {
+        set_error("Web page path cannot contain newlines");
         free(path);
         return false;
     }

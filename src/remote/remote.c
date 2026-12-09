@@ -1163,7 +1163,7 @@ static bool names_page(const struct json_value *value) {
 
 /* The file at PATH as the viewer page's ICON, if it is a square PNG of a size icons have. */
 static bool read_icon(const char *path, struct stream_icon *icon) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     struct stat info;
     if (fd < 0 || fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size < 24 ||
         info.st_size > ICON_FILE_LIMIT) {
@@ -1178,12 +1178,16 @@ static bool read_icon(const char *path, struct stream_icon *icon) {
         if (count > 0) done += (size_t)count;
     }
     close(fd);
+    if (done < length) {
+        free(data);
+        return false;
+    }
     /* A PNG starts with its signature, then the header chunk: width and height, big-endian. */
     static const uint8_t start[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
                                     0,    0,   0,   13,  'I',  'H',  'D',  'R'};
     uint32_t side[2] = {0, 0};
     for (int i = 0; i < 8; i++) side[i / 4] = side[i / 4] << 8 | data[16 + i];
-    if (done < length || memcmp(data, start, sizeof start) || side[0] != side[1] ||
+    if (memcmp(data, start, sizeof start) || side[0] != side[1] ||
         side[0] < ICON_SIDE_MIN || side[0] > ICON_SIDE_MAX) {
         free(data);
         return false;
@@ -1657,7 +1661,10 @@ static void play(struct remote *remote, const struct stream_event *event) {
     case STREAM_EVENT_SWIPE:
     case STREAM_EVENT_PINCH: gesture(remote, event); break;
     case STREAM_EVENT_TEXT: inject_text(remote, event->text, event->text_length); break;
-    case STREAM_EVENT_RESIZE: resize_output(remote, event->width, event->height, event->scale); break;
+    case STREAM_EVENT_RESIZE:
+        if (!remote->server->seat_state.locked)
+            resize_output(remote, event->width, event->height, event->scale);
+        break;
     case STREAM_EVENT_QUALITY:
         remote->max_width = event->max_width > 0 ? event->max_width : REMOTE_WIDTH;
         remote->max_height = event->max_height > 0 ? event->max_height : REMOTE_HEIGHT;
@@ -1666,9 +1673,11 @@ static void play(struct remote *remote, const struct stream_event *event) {
         redraw(remote);
         break;
     case STREAM_EVENT_OUTPUT:
-        snprintf(remote->wanted, sizeof remote->wanted, "%s", event->name);
-        retarget(remote);
-        publish_outputs(remote);
+        if (!remote->server->seat_state.locked) {
+            snprintf(remote->wanted, sizeof remote->wanted, "%s", event->name);
+            retarget(remote);
+            publish_outputs(remote);
+        }
         break;
     case STREAM_EVENT_CLIPBOARD:
         /* Nor does a viewer at the lock put anything where a client would paste it. */
@@ -1727,8 +1736,8 @@ static void query_egl_drm_node(struct server *server, EGLDisplay *out_dpy, char 
 }
 
 void remote_init(struct server *server, const char *listen, const char *token) {
-    /* PORT, or ADDRESS:PORT; an IPv6 address goes in brackets. */
-    char address[256] = "";
+    /* PORT defaults to loopback (127.0.0.1); use ADDRESS:PORT explicitly to expose externally. */
+    char address[256] = "127.0.0.1";
     const char *colon = strrchr(listen, ':');
     int port = atoi(colon ? colon + 1 : listen);
     if (colon) {
