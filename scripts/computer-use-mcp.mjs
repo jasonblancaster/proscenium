@@ -4,7 +4,7 @@
  * computer-use service (examples/lib/computer-use.ts) over
  * $XDG_RUNTIME_DIR/proscenium-computer-use.sock. For Claude Code:
  *
- *   claude mcp add proscenium -- node /path/to/proscenium/scripts/computer-use-mcp.mjs
+ *   claude mcp add proscenium-computer-use -- node /path/to/proscenium/scripts/computer-use-mcp.mjs
  *
  * The world shows the agent while it is connected, by PROSCENIUM_AGENT_NAME
  * (Claude unless set). Coordinates are pixels of the world's surface, whatever
@@ -15,7 +15,12 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-const path = join(process.env.XDG_RUNTIME_DIR ?? "/tmp", "proscenium-computer-use.sock");
+const runtimeDir = process.env.XDG_RUNTIME_DIR;
+const path = process.env.PROSCENIUM_COMPUTER_USE_SOCKET || (runtimeDir ? join(runtimeDir, "proscenium-computer-use.sock") : "");
+if (!path) {
+  console.error("XDG_RUNTIME_DIR or PROSCENIUM_COMPUTER_USE_SOCKET must be set.");
+  process.exit(1);
+}
 const name = process.env.PROSCENIUM_AGENT_NAME ?? "Claude";
 
 const point = { x: { type: "number", description: "Pixels across the surface map, from its left." },
@@ -73,8 +78,15 @@ function service() {
       buffered += chunk;
       let end;
       while ((end = buffered.indexOf("\n")) >= 0) {
-        const message = JSON.parse(buffered.slice(0, end));
+        const raw = buffered.slice(0, end);
         buffered = buffered.slice(end + 1);
+        if (!raw.trim()) continue;
+        let message;
+        try {
+          message = JSON.parse(raw);
+        } catch {
+          continue;
+        }
         const waiter = message.id !== undefined ? pending.get(message.id) : undefined;
         if (waiter) {
           pending.delete(message.id);
@@ -164,7 +176,14 @@ input.on("close", async () => {
 
 input.on("line", async (line) => {
   if (!line.trim()) return;
-  const { id, method, params } = JSON.parse(line);
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    send({ id: null, error: { code: -32700, message: "Parse error" } });
+    return;
+  }
+  const { id, method, params } = parsed;
   if (id === undefined) return; // notifications
   try {
     switch (method) {

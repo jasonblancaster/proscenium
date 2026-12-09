@@ -441,9 +441,12 @@ function pointer(path: string): string[] {
   return path.replace(/^\//, "").split("/").map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
 }
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** STATE with VALUE at PATH (undefined removes it), copied along the way; INSERT puts it before an array's item, as JSON Patch's add. */
 function setAt(state: State, path: string, value: unknown, insert = false): State {
   const parts = pointer(path);
+  if (parts.some((part) => FORBIDDEN_KEYS.has(part))) return state;
   if (!parts.length) return isObject(value) ? { ...value } : {};
   const root: State = { ...state };
   let node: Record<string, unknown> | unknown[] = root;

@@ -103,7 +103,8 @@ function load(): void {
   for (const [id, known] of saved.made ?? []) made.set(id, known);
   for (const feed of saved.feeds ?? []) startFeed(feed);
   sessionFile = saved.session;
-  allowAll = saved.allowAll === true;
+  // Never persist allowAll across restarts; each session starts requiring approval.
+  allowAll = false;
   ui.restore(saved.records ?? {});
   // Nothing waits on an approval from before any more: it is marked not run.
   for (const [id, known] of made) {
@@ -124,7 +125,7 @@ function save(): void {
   clearTimeout(saveTimer);
   saveTimer = undefined;
   const saved: Saved = { messages, made: [...made], feeds: [...feeds.values()].map((running) => running.feed),
-                         records: ui.records(), session: sessionFile, allowAll };
+                         records: ui.records(), session: sessionFile };
   writeFileSync(`${savedFile}.new`, JSON.stringify(saved));
   renameSync(`${savedFile}.new`, savedFile);
 }
@@ -679,9 +680,9 @@ function tools(): ToolDefinition[] {
       if (!params.command) return text("A feed needs a command.");
       const every = Math.min(Math.max(Math.round(params.every ?? 2), 1), 3600);
       const title = made.get(params.id)?.title ?? params.id;
-      const answer: Answer = allowAll ? "run" : await approve({ heading: `Update ${title} every ${every} s?`, code: params.command }, signal);
+      // Recurring shell feeds persist across sessions and always require explicit approval.
+      const answer: Answer = await approve({ heading: `Update ${title} every ${every} s?`, code: params.command }, signal);
       if (answer === "deny") return text("The person did not allow this command.");
-      if (answer === "always") allowAll = true;
       const feed: Feed = { id: params.id, name, command: params.command, every, into: params.into || "/value",
                            parse: params.parse, keep: params.keep ? Math.min(Math.max(Math.round(params.keep), 2), 500) : undefined };
       // A command that fails at once is not left running: the model fixes it and calls again.
@@ -713,12 +714,12 @@ function tools(): ToolDefinition[] {
       const lines = params.source.split("\n").length;
       // Writing over an app already there, or putting one of the person's over Proscenium's own of that name.
       const replacing = existsSync(file) || (await ui.apps()).apps?.some((app) => app.name === name);
-      const answer: Answer = allowAll ? "run" : await approve({
-        heading: `${replacing ? "Replace" : "Run"} the ${params.title} app?`, note: params.description, code: params.source, fold: true,
+      // Persistent apps always require explicit approval with code visible.
+      const answer: Answer = await approve({
+        heading: `${replacing ? "Replace" : "Run"} the ${params.title} app?`, note: params.description, code: params.source, fold: false,
         where: `${file.replace(home, "~")} · ${lines} lines · runs on its own until it ends or is stopped`,
       }, signal);
       if (answer === "deny") return failed("The person did not allow this app. Ask them what to change.");
-      if (answer === "always") allowAll = true;
       mkdirSync(dir, { recursive: true });
       writeFileSync(file, params.source.endsWith("\n") ? params.source : `${params.source}\n`);
       writeFileSync(join(dir, "app.json"), `${JSON.stringify({ title: params.title, description: params.description }, null, 2)}\n`);

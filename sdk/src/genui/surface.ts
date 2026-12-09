@@ -10,6 +10,15 @@ import { immutableSetByPath } from "@json-render/core/store-utils";
 
 export type { JsonPatch, Spec, StateModel, UIElement };
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_STATE_DEPTH = 64;
+
+function assertSafeParts(parts: readonly string[]): void {
+  for (const part of parts) {
+    if (FORBIDDEN_KEYS.has(part)) throw new Error(`forbidden pointer segment "${part}"`);
+  }
+}
+
 /** RFC 6901: "/a/b~1c" -> ["a", "b/c"]. */
 export function parsePointer(path: string): string[] {
   if (path === "") return [];
@@ -32,6 +41,7 @@ export class SurfaceState implements StateStore {
   get = (path: string): unknown => getByPath(this.snapshot, path);
 
   set = (path: string, value: unknown): void => {
+    if (path !== "" && path !== "/") assertSafeParts(parsePointer(path));
     if (this.get(path) === value) return;
     this.replace(path === "" || path === "/" ? (value as StateModel) ?? {} : immutableSetByPath(this.snapshot, path, value));
   };
@@ -40,7 +50,10 @@ export class SurfaceState implements StateStore {
     let next = this.snapshot;
     for (const [path, value] of Object.entries(updates)) {
       if (path === "" || path === "/") next = (value ?? {}) as StateModel;
-      else if (getByPath(next, path) !== value) next = immutableSetByPath(next, path, value);
+      else {
+        assertSafeParts(parsePointer(path));
+        if (getByPath(next, path) !== value) next = immutableSetByPath(next, path, value);
+      }
     }
     if (next !== this.snapshot) this.replace(next);
   };
@@ -60,6 +73,8 @@ export class SurfaceState implements StateStore {
 
   /** A JSON patch whose path is within the state ("" is the whole of it). */
   patch(operation: JsonPatch): void {
+    assertSafeParts(parsePointer(operation.path));
+    if (operation.from !== undefined) assertSafeParts(parsePointer(operation.from));
     const next = structuredClone(this.snapshot) as Record<string, unknown>;
     if (operation.path === "" && (operation.op === "add" || operation.op === "replace")) {
       this.replace((operation.value ?? {}) as StateModel);
@@ -102,6 +117,8 @@ export class Surface {
       try {
         if (!patch || typeof patch.path !== "string" || typeof patch.op !== "string") throw new Error("not a patch");
         const parts = parsePointer(patch.path);
+        assertSafeParts(parts);
+        if (patch.from !== undefined) assertSafeParts(parsePointer(patch.from));
         const head = parts[0];
         if (parts.length === 0) {
           if (patch.op !== "add" && patch.op !== "replace") throw new Error("only add or replace the whole spec");
@@ -128,7 +145,7 @@ export class Surface {
             else throw new Error(`${patch.op} of a whole element`);
           } else {
             const key = parts[1]!;
-            const element = elements[key];
+            const element = Object.hasOwn(elements, key) ? elements[key] : undefined;
             if (!element) throw new Error(`no element "${key}"`);
             const changed = structuredClone(element) as unknown as Record<string, unknown>;
             applySpecStreamPatch(changed, { ...patch, path: pointer(parts.slice(2)),
@@ -170,11 +187,11 @@ export class Surface {
     const { root, elements } = this.spec;
     const state = this.state.getSnapshot();
     if (!root) found.push("no /root yet");
-    else if (!elements[root]) found.push(`root "${root}" has no element`);
+    else if (!Object.hasOwn(elements, root)) found.push(`root "${root}" has no element`);
     for (const [key, element] of Object.entries(elements)) {
       if (!known.includes(element.type)) found.push(`element "${key}" has unknown type "${element.type}"`);
       for (const child of element.children ?? []) {
-        if (!elements[child]) found.push(`element "${key}" lists child "${child}", which does not exist`);
+        if (!Object.hasOwn(elements, child)) found.push(`element "${key}" lists child "${child}", which does not exist`);
       }
       const props = element.props as Record<string, unknown> | undefined;
       for (const misplaced of ["visible", "on", "repeat", "watch"]) {
@@ -197,9 +214,10 @@ export class Surface {
 }
 
 /** The paths VALUE reads from state as values, { "$state": path } alone; a $cond's condition may be unset (false). */
-function stateReads(value: unknown, found: Set<string>): void {
+function stateReads(value: unknown, found: Set<string>, depth = 0): void {
+  if (depth >= MAX_STATE_DEPTH) return;
   if (Array.isArray(value)) {
-    for (const each of value) stateReads(each, found);
+    for (const each of value) stateReads(each, found, depth + 1);
     return;
   }
   if (!value || typeof value !== "object") return;
@@ -209,7 +227,7 @@ function stateReads(value: unknown, found: Set<string>): void {
     found.add(record.$state);
     return;
   }
-  for (const key of keys) if (key !== "$cond") stateReads(record[key], found);
+  for (const key of keys) if (key !== "$cond") stateReads(record[key], found, depth + 1);
 }
 
 /** An element as the renderer needs it: props an object and children a list, whatever arrived. */

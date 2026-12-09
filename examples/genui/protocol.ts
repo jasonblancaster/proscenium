@@ -74,7 +74,7 @@ export interface AppInfo {
 /** What a program sends. Requests with `request` get an answer carrying it. */
 export type ClientMessage =
   /** APP: the app this program is ($PROSCENIUM_APP, set by the world that started it). */
-  | { op: "hello"; name: string; agent?: boolean; app?: string; pid?: number }
+  | { op: "hello"; name: string; agent?: boolean; app?: string; pid?: number; token?: string }
   | { op: "open"; id: string; mode?: Mode; place?: Place; title?: string; width?: number; theme?: "light" | "dark";
       spec?: Partial<Spec>; patches?: JsonPatch[]; message?: string; request?: number }
   | { op: "patch"; id: string; patches: JsonPatch[]; request?: number }

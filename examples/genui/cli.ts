@@ -236,7 +236,8 @@ async function main(): Promise<void> {
       const here = dirname(fileURLToPath(import.meta.url));
       const hook = [join(here, "../apps/agents/hook.mjs"), join(here, "apps/agents/hook.mjs")].find((path) => existsSync(path));
       if (!hook) throw new Error("hook.mjs not found beside the Agents app");
-      const run = (timeout: number) => ({ type: "command", command: `${process.execPath} ${hook} ${agent}`, timeout });
+      const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+      const run = (timeout: number) => ({ type: "command", command: `${quote(process.execPath)} ${quote(hook)} ${agent}`, timeout });
       // Quick for what only reports; long for what waits for the person (a permission, Claude's questions).
       const hooks = {
         SessionStart: [{ hooks: [run(10)] }],

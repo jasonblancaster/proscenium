@@ -322,18 +322,27 @@ export class UIClient extends EventEmitter<Events> {
       this.sent = 0;
       this.inflight = [];
       this.send({ op: "hello", name: this.name, agent: this.options.agent,
-                  app: this.options.app ?? (process.env.PROSCENIUM_APP || undefined), pid: process.pid });
+                  app: this.options.app ?? (process.env.PROSCENIUM_APP || undefined), pid: process.pid,
+                  token: process.env.PROSCENIUM_UI_TOKEN || undefined });
       // A new world knows none of this program's interfaces: open them again.
       for (const [id, kept] of this.kept) this.reopen(id, kept);
       this.emit("connect");
     });
     socket.on("data", (chunk: string) => {
       this.buffered += chunk;
+      if (this.buffered.length > 32 * 1024 * 1024) {
+        this.buffered = "";
+        socket.destroy();
+        return;
+      }
       let newline: number;
       while ((newline = this.buffered.indexOf("\n")) >= 0) {
         const line = this.buffered.slice(0, newline);
         this.buffered = this.buffered.slice(newline + 1);
-        if (line.trim()) this.receive(JSON.parse(line) as HostMessage);
+        if (!line.trim()) continue;
+        try {
+          this.receive(JSON.parse(line) as HostMessage);
+        } catch {}
       }
     });
     socket.on("error", () => {});

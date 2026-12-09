@@ -147,7 +147,7 @@ class Bundle {
       target: "chrome120",
       jsx: "automatic",
       outfile: join(this.directory, "app.js"),
-      sourcemap: "inline",
+      sourcemap: this.config.development ? "inline" : false,
       minify: !this.config.development,
       metafile: true,
       logLevel: "silent",
@@ -188,13 +188,18 @@ function bundleFor(module: string): Bundle {
 
 const noBundle = { subscribe: () => () => undefined };
 
+function isAllowedUrl(src: string): boolean {
+  return /^https?:\/\//.test(src) || src === "about:blank";
+}
+
 /** The source to show for SRC and the revision that reloads it; null until a module first builds. */
 function usePageSource(src: string): { src: string; revision?: number } | null {
-  const module = !src.includes("://") && moduleSource.test(src) ? resolveAsset(src) : null;
+  const url = isAllowedUrl(src);
+  const module = !url && moduleSource.test(src) ? resolveAsset(src) : null;
   const bundle = module ? bundleFor(module) : null;
   const revision = useSyncExternalStore((bundle ?? noBundle).subscribe, () => bundle?.revision ?? 0);
   useEffect(() => bundle?.hold(), [bundle]);
-  if (!bundle) return { src: src.includes("://") ? src : resolveAsset(src) };
+  if (!bundle) return { src: url ? src : resolveAsset(src) };
   return revision > 0 ? { src: bundle.directory, revision } : null;
 }
 
@@ -208,8 +213,15 @@ export function Web({ src, props, onMessage, ...rest }: WebProps) {
   const handleMessage = useCallback((event: StageEvent) => {
     const fn = onMessageRef.current;
     if (!fn) return;
-    const { name, value } = JSON.parse((event as { payload: string }).payload) as
-      { name: string; value: unknown };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(String((event as { payload?: unknown }).payload ?? ""));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") return;
+    const { name, value } = parsed as { name?: unknown; value?: unknown };
+    if (typeof name !== "string") return;
     fn(name, value);
   }, []);
   return createElement("web" as never, {

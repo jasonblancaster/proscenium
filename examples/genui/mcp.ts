@@ -338,10 +338,16 @@ async function handle(message: Json): Promise<void> {
   }
 }
 
+const MAX_STDIN_BUFFER = 32 * 1024 * 1024;
 let buffered = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk: string) => {
   buffered += chunk;
+  if (buffered.length > MAX_STDIN_BUFFER) {
+    buffered = "";
+    reply({ id: null, error: { code: -32600, message: "Request exceeds size limit" } });
+    return;
+  }
   let newline: number;
   while ((newline = buffered.indexOf("\n")) >= 0) {
     const line = buffered.slice(0, newline).trim();

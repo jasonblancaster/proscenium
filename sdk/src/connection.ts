@@ -19,6 +19,7 @@ export interface ConnectionHandlers {
 
 const RETRY_MIN_MS = 100;
 const RETRY_MAX_MS = 2000;
+const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 
 export class Connection {
   private socket: Socket | null = null;
@@ -69,7 +70,10 @@ export class Connection {
     socket.on("connect", () => {
       this.retryMs = RETRY_MIN_MS;
       this.buffer = "";
-      const hello: ClientMessage = { type: "hello", protocol: PROTOCOL_VERSION, client: "proscenium" };
+      const token = process.env.PROSCENIUM_DIRECTOR_TOKEN;
+      const hello: ClientMessage = token
+        ? { type: "hello", protocol: PROTOCOL_VERSION, client: "proscenium", token }
+        : { type: "hello", protocol: PROTOCOL_VERSION, client: "proscenium" };
       socket.write(JSON.stringify(hello) + "\n");
     });
     socket.on("data", (chunk: string) => this.receive(chunk));
@@ -89,11 +93,26 @@ export class Connection {
 
   private receive(chunk: string): void {
     const read = traceMotion ? monotonic() : 0;
-    const lines = (this.buffer + chunk).split("\n");
+    const combined = this.buffer + chunk;
+    if (combined.length > MAX_BUFFER_BYTES) {
+      this.buffer = "";
+      this.socket?.destroy(new Error("Compositor message exceeded buffer limit."));
+      return;
+    }
+    const lines = combined.split("\n");
     this.buffer = lines.pop()!;
     for (const line of lines) {
       if (line.length === 0) continue;
-      const message = JSON.parse(line) as ServerMessage;
+      let message: ServerMessage;
+      try {
+        message = JSON.parse(line) as ServerMessage;
+      } catch {
+        this.socket?.destroy(new Error("Invalid JSON from compositor."));
+        return;
+      }
+      if (!message || typeof message !== "object" || typeof (message as { type?: unknown }).type !== "string") {
+        continue;
+      }
       if (traceMotion && message.type === "event") traceEvent("read", message, read);
       // Scene commits are only meaningful after the compositor's snapshot.
       if (message.type === "welcome") this.ready = true;

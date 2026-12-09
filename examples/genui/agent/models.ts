@@ -107,8 +107,9 @@ export function renewSignIn(): Promise<boolean> {
   const before = codexToken();
   const codex = [join(home, ".local/bin/codex"), "/usr/local/bin/codex", "/usr/bin/codex"].find(existsSync) ?? "codex";
   renewing = new Promise<boolean>((resolve) => {
-    const dir = join(tmpdir(), "proscenium-assistant-codex");
-    mkdirSync(dir, { recursive: true });
+    const base = process.env.XDG_RUNTIME_DIR || join(home, ".local", "state", "proscenium");
+    const dir = join(base, "assistant-codex");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     const child = spawn(codex, ["exec", "--skip-git-repo-check", "-s", "read-only", "Reply with just: OK"],
                         { cwd: dir, stdio: "ignore", env: { ...process.env, HOME: home } });
     const timer = setTimeout(() => child.kill(), 90_000);

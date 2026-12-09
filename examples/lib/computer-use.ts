@@ -32,7 +32,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { readlinkSync, rmSync } from "node:fs";
+import { chmodSync, readlinkSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { useEffect, useRef, useSyncExternalStore } from "react";
@@ -222,8 +222,16 @@ function driveBinary(): string {
   return join(dirname(readlinkSync(`/proc/${parent}/exe`)), "proscenium-drive");
 }
 
+const MAX_DRIVE_LINE = 3500;
+const KEYSYM_RE = /^[A-Za-z0-9_]{1,64}$/;
+
 /** Play drive commands LINES, done once the drive is. */
 function drive(lines: string[]): Promise<void> {
+  for (const line of lines) {
+    if (/[\r\n\0]/.test(line) || line.length > MAX_DRIVE_LINE) {
+      return Promise.reject(new Error("Invalid drive command line."));
+    }
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(driveBinary(), [], { stdio: ["pipe", "ignore", "pipe"] });
     let errors = "";
@@ -250,10 +258,17 @@ const keysyms: Record<string, string> = {
 
 /** "ctrl+shift+t" as the drive's chord, or a plain key. */
 function chord(keys: string): string {
+  if (/[\r\n\0]/.test(keys)) throw new Error("Key specification cannot contain newlines or NUL bytes.");
   const parts = keys.split("+").map((part) => part.trim()).filter(Boolean);
   const key = parts.pop() ?? "";
-  const name = keysyms[key.toLowerCase()] ?? key;
-  const held = parts.map((part) => modifiers[part.toLowerCase()]).filter(Boolean);
+  const name = Object.hasOwn(keysyms, key.toLowerCase()) ? keysyms[key.toLowerCase()]! : key;
+  if (!KEYSYM_RE.test(name)) throw new Error(`Invalid key name: ${JSON.stringify(key)}`);
+  const held: string[] = [];
+  for (const part of parts) {
+    const mod = Object.hasOwn(modifiers, part.toLowerCase()) ? modifiers[part.toLowerCase()] : undefined;
+    if (!mod) throw new Error(`Unknown modifier: ${JSON.stringify(part)}`);
+    held.push(mod);
+  }
   return held.length ? `chord ${[...held, name].join("+")}` : `key ${name}`;
 }
 
@@ -287,10 +302,14 @@ export function ComputerUseService({ surface, most = 4 }: { surface: AgentSurfac
   }).current;
   desk.most = most;
   useEffect(() => {
-    const path = join(process.env.XDG_RUNTIME_DIR ?? "/tmp", "proscenium-computer-use.sock");
+    const runtime = process.env.XDG_RUNTIME_DIR;
+    const path = process.env.PROSCENIUM_COMPUTER_USE_SOCKET || (runtime ? join(runtime, "proscenium-computer-use.sock") : "");
+    if (!path) return;
     rmSync(path, { force: true });
     const server: Server = createServer((socket) => serve(socket, desk));
-    server.listen(path);
+    server.listen(path, () => {
+      try { chmodSync(path, 0o600); } catch {}
+    });
     return () => {
       stopComputerUse();
       server.close();
@@ -535,9 +554,17 @@ function serve(socket: Socket, desk: Desk) {
           const before = new Set(desk.windowIds());
           publish(id, { opening: true });
           if (request.op === "type") {
-            // A line at a time, Return between: a newline would end the drive's command.
-            const lines = String(request.text ?? "").split("\n");
-            await drive(lines.flatMap((line, index) => [...(index ? ["key Return"] : []), ...(line ? [`type ${line}`] : [])]));
+            // A line at a time, Return between, chunked well below drive.c's line limit.
+            const lines = String(request.text ?? "").replace(/\r\n?/g, "\n").split("\n");
+            const commands: string[] = [];
+            lines.forEach((line, index) => {
+              if (index) commands.push("key Return");
+              const safe = line.replace(/[\0-\x1f\x7f]/g, "");
+              for (let i = 0; i < safe.length; i += 2000) {
+                commands.push(`type ${safe.slice(i, i + 2000)}`);
+              }
+            });
+            await drive(commands);
           } else {
             await drive([chord(String(request.keys ?? ""))]);
             // A key may open a window, which is the agent's to work in then.

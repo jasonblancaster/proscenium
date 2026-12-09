@@ -17,9 +17,10 @@
 // the director, which stops them as it goes.
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, copyFileSync, cpSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
   renameSync, rmSync, statSync, truncateSync, writeSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { appName, appsFolder, appStateFolder } from "./protocol.js";
 
 export interface AppManifest {
@@ -35,6 +36,7 @@ export interface AppManifest {
 
 interface Run {
   child: ChildProcess;
+  token: string;
   started: number;
   /** Stopped on purpose: its end is not a crash. */
   stopping?: boolean;
@@ -144,7 +146,10 @@ function readManifest(dir: string, name: string, builtin: boolean): AppManifest 
   const command = Array.isArray(json.command) && json.command.length && json.command.every((word) => typeof word === "string")
     ? json.command as string[] : undefined;
   const named = typeof json.entry === "string" ? [json.entry] : entries;
-  const entry = command ? undefined : named.map((file) => join(dir, file)).find((file) => existsSync(file));
+  const rootDir = resolve(dir);
+  const entry = command ? undefined : named
+    .map((file) => resolve(rootDir, file))
+    .find((file) => file.startsWith(`${rootDir}/`) && existsSync(file));
   if (!command && !entry) return undefined;
   return {
     name, builtin, dir, entry, command,
@@ -159,6 +164,14 @@ export function appRunning(name: string): boolean {
 
 export function appPid(name: string): number | undefined {
   return kept.runs.get(name)?.child.pid;
+}
+
+export function appTokenMatches(name: string, token: unknown): boolean {
+  const expected = kept.runs.get(name)?.token;
+  if (!expected || typeof token !== "string") return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(token, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function appEnded(name: string): string | undefined {
@@ -196,6 +209,7 @@ export function startApp(name: string): { ok: boolean; error?: string } {
   const [program, ...args] = manifest.command ?? [process.execPath, kept.runner!, manifest.entry!];
   let fd: number | undefined;
   let child: ChildProcess;
+  const token = randomBytes(32).toString("hex");
   try {
     mkdirSync(state, { recursive: true });
     rotate(log);
@@ -203,7 +217,8 @@ export function startApp(name: string): { ok: boolean; error?: string } {
     writeSync(fd, startLine(new Date()));
     child = spawn(program!, args, {
       cwd: manifest.dir, stdio: ["ignore", fd, fd], detached: true,
-      env: { ...process.env, PROSCENIUM_UI_SOCKET: kept.socket, PROSCENIUM_APP: name, PROSCENIUM_APP_TITLE: manifest.title,
+      env: { ...process.env, PROSCENIUM_UI_SOCKET: kept.socket, PROSCENIUM_UI_TOKEN: token,
+             PROSCENIUM_APP: name, PROSCENIUM_APP_TITLE: manifest.title,
              PROSCENIUM_APP_DIR: manifest.dir, PROSCENIUM_APP_DATA: state, NODE_ENV: "production" },
     });
   } catch (error) {
@@ -212,7 +227,7 @@ export function startApp(name: string): { ok: boolean; error?: string } {
     if (fd !== undefined) closeSync(fd);
   }
   let end!: () => void;
-  const run: Run = { child, started: Date.now(), ended: new Promise((resolve) => (end = resolve)), end };
+  const run: Run = { child, token, started: Date.now(), ended: new Promise((resolve) => (end = resolve)), end };
   child.on("error", (error) => {
     // A program that is not there, or can't be run, never exits: this is its end.
     if (child.pid === undefined) finish(name, run, { failure: error.message });

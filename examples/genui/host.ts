@@ -8,11 +8,12 @@
 // and knows which connection is which app by its hello.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { rmSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { copyData, getCamera } from "proscenium";
 import { catalogPrompt, componentNames, Surface, type JsonPatch } from "proscenium/genui";
-import { appEnded, appLog, appPid, appRunning, findApp, listApps, restartApp, runningApps, startApp, stopApp,
+import { appEnded, appLog, appPid, appRunning, appTokenMatches, findApp, listApps, restartApp, runningApps, startApp, stopApp,
   subscribeApps, type AppManifest } from "./apps.js";
 import { modes, protocolVersion, type AppInfo, type ChatMessage, type ClientMessage, type HostMessage, type Mode,
   type Place } from "./protocol.js";
@@ -122,7 +123,9 @@ export class UIHost {
     rmSync(path, { force: true });
     this.server = createServer((socket) => this.serve(socket));
     this.server.on("error", (error) => console.error(`[genui] ${error.message}`));
-    this.server.listen(path);
+    this.server.listen(path, () => {
+      try { chmodSync(path, 0o600); } catch {}
+    });
     this.stopWatchingApps = subscribeApps(() => this.changed());
   }
 
@@ -374,10 +377,25 @@ export class UIHost {
     switch (message.op) {
       case "hello":
         client.name = String(message.name || "program").slice(0, 60);
-        if (typeof message.app === "string" && message.app) client.app = message.app;
+        if (typeof message.app === "string" && message.app) {
+          // Supervised apps must prove identity with the per-spawn token.
+          if (appRunning(message.app) && !appTokenMatches(message.app, message.token)) {
+            this.send(client.id, { type: "error", message: `Unauthorized app claim for "${message.app}".`, fatal: true });
+            client.socket.end();
+            this.drop(client);
+            return;
+          }
+          client.app = message.app;
+        }
         if (typeof message.pid === "number") client.pid = message.pid;
         if (client.app) this.deliver(client.app);
         if (message.agent) {
+          if (kept.token && !tokenMatches(kept.token, message.token)) {
+            this.send(client.id, { type: "error", message: "Unauthorized assistant connection.", fatal: true });
+            client.socket.end();
+            this.drop(client);
+            return;
+          }
           // One assistant keeps the chat; a newer one replaces it, as a newer director does.
           const older = this.agent();
           if (older && older !== client) {
@@ -735,6 +753,7 @@ function clampWidth(width: unknown): number {
 
 interface Kept {
   child?: ChildProcess;
+  token?: string;
   exitHooked?: boolean;
   /** Started by this director and not stopped: a crash starts it again. */
   wanted?: boolean;
@@ -752,13 +771,21 @@ const kept = ((globalThis as Record<string, unknown>).__prosceniumAssistant ??= 
  * again if it crashes. An assistant that exits cleanly (stopped, or replaced by
  * another that took the chat) is left stopped.
  */
+function tokenMatches(expected: string, given: unknown): boolean {
+  if (typeof given !== "string") return false;
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(given, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export function startAssistant(runner: string, program: string, socket: string): void {
   kept.wanted = true;
   if (kept.child && kept.child.exitCode === null && kept.child.signalCode === null) return;
   clearTimeout(kept.restart);
+  kept.token = randomBytes(32).toString("hex");
   const child = spawn(process.execPath, [runner, program], {
     stdio: ["ignore", "inherit", "inherit"],
-    env: { ...process.env, PROSCENIUM_UI_SOCKET: socket, NODE_ENV: "production" },
+    env: { ...process.env, PROSCENIUM_UI_SOCKET: socket, PROSCENIUM_UI_TOKEN: kept.token, NODE_ENV: "production" },
   });
   child.on("error", (error) => console.error(`[genui] assistant: ${error.message}`));
   child.on("exit", (code, signal) => {

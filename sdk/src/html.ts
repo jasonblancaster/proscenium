@@ -77,9 +77,10 @@ img { display: block; }
 `;
 
 const warned = new Set<string>();
+const MAX_WARNED = 256;
 
 function warn(message: string): void {
-  if (warned.has(message)) return;
+  if (warned.has(message) || warned.size >= MAX_WARNED) return;
   warned.add(message);
   console.error(`[stage] html: ${message}`);
 }
@@ -240,7 +241,7 @@ function fill(value: string): unknown {
   let angle = 180;
   const first = parts[0]!;
   const directions: Record<string, number> = { "to top": 0, "to right": 90, "to bottom": 180, "to left": 270 };
-  if (first in directions) angle = directions[parts.shift()!]!;
+  if (Object.hasOwn(directions, first)) angle = directions[parts.shift()!]!;
   else if (/^-?[\d.]+(deg|rad|turn|grad)$/.test(first)) angle = degrees(parts.shift()!);
   if (parts.length !== 2 || parts.some((part) => split(part).length > 1)) {
     warn("linear-gradient takes two colors without stops");
@@ -280,8 +281,9 @@ function transition(value: unknown): Record<string, Motion> | undefined {
     const name = parts.find((part) => !times.includes(part) && !/^(linear|ease|cubic-bezier)/.test(part)) ?? "all";
     const ease = parts.find((part) => /^(linear|ease|cubic-bezier)/.test(part));
     const motion = tween(seconds(times[0] ?? "0s"), easing(ease), { delay: times[1] ? seconds(times[1]) : undefined });
-    for (const target of transitionNames[name] ?? []) out[target] = motion;
-    if (!(name in transitionNames)) warn(`transition of ${name} is not supported`);
+    const targets = Object.hasOwn(transitionNames, name) ? transitionNames[name]! : undefined;
+    for (const target of targets ?? []) out[target] = motion;
+    if (!targets) warn(`transition of ${name} is not supported`);
   }
   return out;
 }
@@ -329,7 +331,7 @@ const families: Record<string, string> = {
 function family(value: string): string {
   return value.split(",").map((name) => {
     const plain = name.trim().replace(/^["']|["']$/g, "");
-    return families[plain] ?? plain;
+    return Object.hasOwn(families, plain) ? families[plain]! : plain;
   }).join(", ");
 }
 
@@ -344,7 +346,10 @@ export function textStyle(tag: string, css: Css, inherited: TextStyle): TextStyl
   const size = px(css.fontSize);
   if (size !== undefined) style.size = size;
   else if (typeof css.fontSize === "string" && css.fontSize.endsWith("em")) style.size = inherited.size * parseFloat(css.fontSize);
-  if (css.fontWeight !== undefined) style.weight = weights[String(css.fontWeight)] ?? Number(css.fontWeight);
+  if (css.fontWeight !== undefined) {
+    const key = String(css.fontWeight);
+    style.weight = Object.hasOwn(weights, key) ? weights[key]! : Number(css.fontWeight);
+  }
   if (css.fontStyle !== undefined) style.italic = css.fontStyle === "italic";
   if (css.lineHeight !== undefined) {
     const pixels = typeof css.lineHeight === "string" && css.lineHeight.endsWith("px") ? px(css.lineHeight) : undefined;
@@ -523,7 +528,10 @@ export function spanProps(tag: string, props: Props): Props {
   if (typeof css.color === "string") out.color = css.color;
   if (typeof css.fontFamily === "string") out.font = family(css.fontFamily);
   if (px(css.fontSize) !== undefined) out.size = px(css.fontSize);
-  if (css.fontWeight !== undefined) out.weight = weights[String(css.fontWeight)] ?? Number(css.fontWeight);
+  if (css.fontWeight !== undefined) {
+    const key = String(css.fontWeight);
+    out.weight = Object.hasOwn(weights, key) ? weights[key]! : Number(css.fontWeight);
+  }
   if (css.fontStyle !== undefined) out.italic = css.fontStyle === "italic";
   return out;
 }
@@ -543,7 +551,7 @@ export function imageProps(props: Props): Props {
   writeBox(css, out);
   out.width ??= px(props.width);
   out.height ??= px(props.height);
-  if (typeof css.objectFit === "string") out.fit = fits[css.objectFit] ?? "fill";
+  if (typeof css.objectFit === "string") out.fit = Object.hasOwn(fits, css.objectFit) ? fits[css.objectFit]! : "fill";
   for (const name of ["onLoad", "onError"]) if (props[name] !== undefined) out[name] = props[name];
   return out;
 }

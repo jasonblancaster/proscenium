@@ -9,7 +9,7 @@
 // Started by the first hook that tells it something; it quits once no agent is
 // left to show.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { app, type Element, type View } from "proscenium-app";
 
@@ -311,11 +311,16 @@ function show(): void {
 
 type Decision = Record<string, unknown> | null;
 
+const UI_ONLY_MCP_TOOLS = new Set([
+  "ask_person", "show_interface", "update_interface", "wait_for_person",
+  "close_interface", "notify_person", "interface_components",
+]);
+
 /** Ask the person what EVENT wants, in a card over everything, and give the hook its answer (null: ask in the terminal). */
 async function request(session: Session, event: HookEvent, signal: AbortSignal): Promise<Decision> {
-  // The proscenium MCP server's tools only put things on this screen, where the person answers anyway:
-  // asking whether the agent may ask is noise.
-  if (event.hook_event_name === "PermissionRequest" && /^mcp__proscenium__/.test(event.tool_name ?? "")) {
+  // Only auto-approve the UI-only proscenium-mcp tools (never computer-use tools sharing a prefix).
+  const mcpMatch = /^mcp__proscenium(?:_ui|-ui)?__(.+)$/.exec(event.tool_name ?? "");
+  if (event.hook_event_name === "PermissionRequest" && mcpMatch && UI_ONLY_MCP_TOOLS.has(mcpMatch[1]!)) {
     return { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } };
   }
   const id = `ask-${Date.now().toString(36)}-${(asks + Math.random()).toString(36).slice(2, 6)}`;
@@ -465,7 +470,8 @@ function editOf(tool: string, input: Record<string, unknown>): { before: string;
   const path = String(input.file_path ?? "");
   let file: string | undefined;
   try {
-    file = readFileSync(path, "utf8");
+    const st = statSync(path);
+    if (st.isFile() && st.size <= 2 * 1024 * 1024) file = readFileSync(path, "utf8");
   } catch {}
   let after: string;
   const replace = (text: string, edit: Record<string, unknown>) => {

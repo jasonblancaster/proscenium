@@ -301,7 +301,7 @@ export interface OutputConfig {
 }
 
 export type ClientMessage =
-  | { type: "hello"; protocol: number; client: string }
+  | { type: "hello"; protocol: number; client: string; token?: string }
   | { type: "commit"; ops: Op[] }
   | { type: "focus"; window: number | null }
   | { type: "close"; window: number }

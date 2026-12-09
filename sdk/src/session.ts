@@ -3,9 +3,10 @@
 // and actions reach through `currentSession`.
 
 import { spawn } from "node:child_process";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { lstat, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ReactNode } from "react";
 import { Connection } from "./connection.js";
 import { Container, createRoot, reconciler } from "./host.js";
@@ -248,13 +249,25 @@ export class Session {
       pending?.reject(new Error(message.error ?? "The compositor could not take the screenshot."));
       return;
     }
+    let validated = false;
     try {
+      const expectedDir = await realpath(process.env.XDG_RUNTIME_DIR || tmpdir());
+      const actualDir = await realpath(dirname(message.path));
+      const name = basename(message.path);
+      if (actualDir !== expectedDir || !/^proscenium-\d+-capture-[A-Za-z0-9_-]+\.rgba$/.test(name)) {
+        throw new Error("Unexpected screenshot path from compositor.");
+      }
+      const info = await lstat(message.path);
+      if (!info.isFile() || (typeof process.getuid === "function" && info.uid !== process.getuid())) {
+        throw new Error("Screenshot path is not a private regular file.");
+      }
+      validated = true;
       const pixels = await readFile(message.path);
       pending?.resolve({ width: message.width ?? 0, height: message.height ?? 0, pixels });
     } catch (error) {
       pending?.reject(error as Error);
     } finally {
-      await rm(message.path, { force: true });
+      if (validated) await rm(message.path, { force: true });
     }
   }
 
@@ -268,8 +281,9 @@ export class Session {
   async copyData(mime: string, data: Uint8Array): Promise<void> {
     // The compositor reads the file from the runtime directory and deletes it.
     const directory = process.env.XDG_RUNTIME_DIR ?? tmpdir();
-    const path = join(directory, `proscenium-clipboard-${process.pid}-${this.nextClipboardFile++}`);
-    await writeFile(path, data, { mode: 0o600 });
+    const suffix = randomBytes(8).toString("hex");
+    const path = join(directory, `proscenium-clipboard-${process.pid}-${this.nextClipboardFile++}-${suffix}`);
+    await writeFile(path, data, { mode: 0o600, flag: "wx" });
     if (this.connection.connected) this.connection.send({ type: "set-clipboard", mime, path });
     else await rm(path, { force: true });
   }

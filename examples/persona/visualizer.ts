@@ -2,7 +2,8 @@
 // from cava (github.com/karlstav/cava) when it is installed, as the original's
 // cava plugin did. It runs only while something reads it.
 
-import { rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { useSyncExternalStore } from "react";
@@ -23,8 +24,10 @@ frame_delimiter = 10
 
 /** Bar heights in 0..1, or null without cava. */
 const spectrum = new Source<number[] | null>(null, (source) => {
-  const path = join(tmpdir(), `proscenium-cava-${process.pid}.conf`);
-  writeFileSync(path, config);
+  const dir = process.env.XDG_RUNTIME_DIR || join(tmpdir(), `proscenium-cava-${process.pid}-${randomBytes(4).toString("hex")}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = join(dir, `proscenium-cava-${process.pid}-${randomBytes(4).toString("hex")}.conf`);
+  writeFileSync(path, config, { mode: 0o600, flag: "wx" });
   const stop = follow("cava", ["-p", path], (line) => {
     const bars = line.split(";").filter(Boolean).map((value) => Number(value) / 1000);
     if (bars.length > 1) source.set(bars);

@@ -25,8 +25,8 @@ const defaults: InlineColors = { accent: "#2f6fed", code: "#17171a" };
 /** Inline Markdown in TEXT as Pango markup. */
 export function inlineMarkup(text: string, colors: InlineColors = defaults): string {
   const codes: string[] = [];
-  // Code spans first, so nothing inside them is read as emphasis.
-  let out = text.replace(/`([^`\n]+)`/g, (_, code: string) => {
+  // Strip NUL bytes so untrusted input cannot forge internal code-span placeholders.
+  let out = text.replace(/\u0000/g, "").replace(/`([^`\n]+)`/g, (_, code: string) => {
     codes.push(code);
     return `\u0000${codes.length - 1}\u0000`;
   });
@@ -37,8 +37,11 @@ export function inlineMarkup(text: string, colors: InlineColors = defaults): str
   out = out.replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, "$1<i>$2</i>");
   out = out.replace(/(^|[^_\w])_([^_\s][^_\n]*?)_(?!\w)/g, "$1<i>$2</i>");
   out = out.replace(/~~([^~\n]+)~~/g, "<s>$1</s>");
-  return out.replace(/\u0000(\d+)\u0000/g, (_, index: string) =>
-    `<span font_family="Noto Sans Mono, monospace" size="92%" background="${colors.code}" bgalpha="9%"> ${escapeMarkup(codes[Number(index)]!)} </span>`);
+  return out.replace(/\u0000(\d+)\u0000/g, (_, index: string) => {
+    const snippet = codes[Number(index)];
+    if (snippet === undefined) return "";
+    return `<span font_family="Noto Sans Mono, monospace" size="92%" background="${colors.code}" bgalpha="9%"> ${escapeMarkup(snippet)} </span>`;
+  });
 }
 
 /** TEXT's blocks. */

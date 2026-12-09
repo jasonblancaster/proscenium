@@ -9,10 +9,11 @@
 // draws what it has. A spec that fails to draw shows why, inside its own box,
 // and never takes the world down with it.
 
-import { createHash } from "node:crypto";
-import { mkdirSync, existsSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Children, Component, createContext, isValidElement, memo, useContext, useEffect, useMemo, useRef, useState,
   useSyncExternalStore, type ReactNode } from "react";
 import { evaluateVisibility, getByPath, resolveActionParam, resolveBindings, resolveElementProps,
@@ -64,7 +65,7 @@ interface Generation {
   shown: boolean;
   elements: Record<string, UIElement>;
   state: StateModel;
-  run: (bindings: ActionBinding | ActionBinding[] | undefined, scope: Scope) => void;
+  run: (bindings: ActionBinding | ActionBinding[] | undefined, scope: Scope, userInitiated?: boolean) => void;
 }
 
 const GenerationContext = createContext<Generation | null>(null);
@@ -81,7 +82,7 @@ interface Rendered {
   props: Record<string, unknown>;
   children?: ReactNode;
   /** Run the element's bindings for EVENT. */
-  emit: (event: string) => void;
+  emit: (event: string, userInitiated?: boolean) => void;
   /** Whether the element binds EVENT to anything, e.g. to look pressable. */
   listens: (event: string) => boolean;
   /** A setter for a prop bound with $bindState or $bindItem, if it is. */
@@ -124,15 +125,24 @@ function block(element: UIElement | undefined): boolean {
 }
 
 let nextId = 0;
+const MAX_TREE_DEPTH = 48;
+const MAX_REPEAT_ITEMS = 500;
+const MAX_RESOLVE_DEPTH = 64;
+const MAX_WATCH_RUNS = 16;
+
+function own<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
 
 /** VALUE with every {"$state"} read and every "$id" made, as pushState's value is. */
-function deepResolve(value: unknown, get: (path: string) => unknown): unknown {
+function deepResolve(value: unknown, get: (path: string) => unknown, depth = 0): unknown {
+  if (depth >= MAX_RESOLVE_DEPTH) return value;
   if (value === "$id") return `${Date.now().toString(36)}-${(nextId++).toString(36)}`;
-  if (Array.isArray(value)) return value.map((item) => deepResolve(item, get));
+  if (Array.isArray(value)) return value.map((item) => deepResolve(item, get, depth + 1));
   if (value && typeof value === "object") {
     const object = value as Record<string, unknown>;
     if (typeof object.$state === "string" && Object.keys(object).length === 1) return get(object.$state);
-    return Object.fromEntries(Object.entries(object).map(([key, item]) => [key, deepResolve(item, get)]));
+    return Object.fromEntries(Object.entries(object).map(([key, item]) => [key, deepResolve(item, get, depth + 1)]));
   }
   return value;
 }
@@ -155,23 +165,24 @@ export function GeneratedView({ surface, onAction, fallback = null, title }: Gen
     shown: shown.current,
     elements: spec.elements,
     state,
-    run: (bindings, scope) => {
+    run: (bindings, scope, userInitiated = true) => {
       for (const binding of bindings === undefined ? [] : Array.isArray(bindings) ? bindings : [bindings]) {
-        runBinding(surface, binding, scope, latest.current);
+        runBinding(surface, binding, scope, latest.current, userInitiated);
       }
     },
   };
-  if (!spec.root || !spec.elements[spec.root]) return <>{fallback}</>;
+  if (!spec.root || !own(spec.elements, spec.root)) return <>{fallback}</>;
   return (
     <GenerationContext.Provider value={generation}>
       <Boundary key={spec.root}>
-        <ElementView id={spec.root} scope={{}} />
+        <ElementView id={spec.root} scope={{}} depth={0} ancestors={new Set()} />
       </Boundary>
     </GenerationContext.Provider>
   );
 }
 
-function runBinding(surface: Surface, binding: ActionBinding, scope: Scope, onAction: ActionHandler | undefined): void {
+function runBinding(surface: Surface, binding: ActionBinding, scope: Scope, onAction: ActionHandler | undefined,
+                    userInitiated = true): void {
   if (!binding || typeof binding.action !== "string") return;
   const store = surface.state;
   const context = propContext(store.getSnapshot(), scope);
@@ -198,7 +209,7 @@ function runBinding(surface: Surface, binding: ActionBinding, scope: Scope, onAc
         : Object.entries(surface.spec.elements).filter(([, element]) => element.type === "Countdown").map(([key]) => key);
       for (const timer of wanted) {
         // Back to its seconds, and stopped: a running bound to state is set false.
-        const running = (surface.spec.elements[timer]?.props as Record<string, unknown> | undefined)?.running as
+        const running = (own(surface.spec.elements, timer)?.props as Record<string, unknown> | undefined)?.running as
           { $state?: unknown; $bindState?: unknown } | undefined;
         const path = running && typeof running === "object" ? running.$bindState ?? running.$state : undefined;
         if (typeof path === "string") store.set(path, false);
@@ -213,6 +224,8 @@ function runBinding(surface: Surface, binding: ActionBinding, scope: Scope, onAc
       break;
     }
     default:
+      // Passive lifecycle triggers (Watch / Countdown done) may not silently overwrite the clipboard.
+      if (!userInitiated && binding.action === "copy") break;
       onAction?.(binding.action, params);
   }
   const success = binding.onSuccess as { set?: Record<string, unknown> } | undefined;
@@ -236,7 +249,9 @@ class Boundary extends Component<{ children?: ReactNode }, { error: string | nul
   }
 }
 
-const ElementView = memo(function ElementView({ id, scope }: { id: string; scope: Scope }) {
+const ElementView = memo(function ElementView(
+  { id, scope, depth, ancestors }: { id: string; scope: Scope; depth: number; ancestors: ReadonlySet<string> },
+) {
   const generation = useContext(GenerationContext)!;
   const arriving = useContext(ArrivingContext);
   const styles = useStyles();
@@ -248,12 +263,14 @@ const ElementView = memo(function ElementView({ id, scope }: { id: string; scope
   useEffect(() => {
     if (born.current && arrived !== showing.current) setArrived(showing.current);
   });
-  const element = generation.elements[id];
+  const element = depth < MAX_TREE_DEPTH && !ancestors.has(id) ? own(generation.elements, id) : undefined;
   if (!element) {
     // Hidden or not streamed in yet: whenever it shows, it arrives.
     born.current = null;
     return null;
   }
+  const nextAncestors = new Set(ancestors);
+  nextAncestors.add(id);
   const context = propContext(generation.state, scope);
   let visible = element.visible;
   let itemFilter: UIElement["visible"];
@@ -276,18 +293,22 @@ const ElementView = memo(function ElementView({ id, scope }: { id: string; scope
     const path = resolveRepeatStatePath(element.repeat.statePath, scope.basePath ?? null);
     const items = path === undefined ? undefined : getByPath(generation.state, path);
     const keyField = element.repeat.key;
-    children = Array.isArray(items) ? items.flatMap((item, index) => {
+    children = Array.isArray(items) ? items.slice(0, MAX_REPEAT_ITEMS).flatMap((item, index) => {
       if (itemFilter !== undefined
           && !evaluateVisibility(itemFilter, { ...context, repeatItem: item, repeatIndex: index })) return [];
       const itemScope: Scope = { item, index, basePath: `${path}/${index}` };
       const key = keyField && item && typeof item === "object"
         ? String((item as Record<string, unknown>)[keyField] ?? index) : String(index);
-      return (element.children ?? []).map((child) => <ElementView key={`${key}:${child}`} id={child} scope={itemScope} />);
+      return (element.children ?? []).map((child) => (
+        <ElementView key={`${key}:${child}`} id={child} scope={itemScope} depth={depth + 1} ancestors={nextAncestors} />
+      ));
     }) : null;
   } else {
-    children = (element.children ?? []).map((child) => <ElementView key={child} id={child} scope={scope} />);
+    children = (element.children ?? []).map((child) => (
+      <ElementView key={child} id={child} scope={scope} depth={depth + 1} ancestors={nextAncestors} />
+    ));
   }
-  const Drawn = components[element.type] ?? Unknown;
+  const Drawn = own(components, element.type) ?? Unknown;
   const on = element.on as Record<string, ActionBinding | ActionBinding[]> | undefined;
   const late = born.current === true;
   const rendered: Rendered = {
@@ -297,14 +318,14 @@ const ElementView = memo(function ElementView({ id, scope }: { id: string; scope
     root: id === generation.root,
     props,
     children,
-    emit: (event) => generation.run(on?.[event], scope),
-    listens: (event) => on?.[event] !== undefined,
+    emit: (event, userInitiated = true) => generation.run(on && own(on, event), scope, userInitiated),
+    listens: (event) => (on ? own(on, event) !== undefined : false),
     bound: (prop) => {
       const path = bindings[prop];
       return path === undefined ? undefined : (value) => generation.surface.state.set(path, value);
     },
-    holdsBlocks: (element.children ?? []).some((child) => block(generation.elements[child])),
-    childTypes: (element.children ?? []).map((child) => generation.elements[child]?.type ?? ""),
+    holdsBlocks: (element.children ?? []).some((child) => block(own(generation.elements, child))),
+    childTypes: (element.children ?? []).map((child) => own(generation.elements, child)?.type ?? ""),
     late,
     box: late && arrived !== showing.current ? styles.arrivingBox : styles.movingBox,
     text: late && arrived !== showing.current ? styles.arrivingText : styles.movingText,
@@ -322,13 +343,21 @@ const ElementView = memo(function ElementView({ id, scope }: { id: string; scope
 function Watch({ watch, scope }: { watch: Record<string, ActionBinding | ActionBinding[]>; scope: Scope }) {
   const generation = useContext(GenerationContext)!;
   const seen = useRef<Record<string, unknown> | null>(null);
+  const burst = useRef({ count: 0, since: 0 });
   useEffect(() => {
     const now = Object.fromEntries(Object.keys(watch).map((path) => [path, getByPath(generation.state, path)]));
     const before = seen.current;
     seen.current = now;
     if (!before) return;
+    const t = Date.now();
+    if (t - burst.current.since > 250) burst.current = { count: 0, since: t };
+    if (burst.current.count >= MAX_WATCH_RUNS) return;
     for (const [path, bindings] of Object.entries(watch)) {
-      if (before[path] !== now[path]) generation.run(bindings, scope);
+      if (before[path] !== now[path]) {
+        burst.current.count++;
+        if (burst.current.count > MAX_WATCH_RUNS) break;
+        generation.run(bindings, scope, false);
+      }
     }
   });
   return null;
@@ -354,7 +383,7 @@ function gapOf(value: unknown, fallback: number): number {
   if (typeof value === "number" && Number.isFinite(value)) {
     return gapSteps.reduce((best, step) => (Math.abs(step - value) < Math.abs(best - value) ? step : best));
   }
-  return gaps[text(value)] ?? fallback;
+  return own(gaps, text(value)) ?? fallback;
 }
 
 const alignments: Record<string, BoxProps["alignItems"]> = {
@@ -488,8 +517,8 @@ function Stack({ props, children, holdsBlocks, childTypes, box }: Rendered) {
   // rest of the interface keeps.
   return (
     <Box flexDirection={horizontal ? "row" : "column"} gap={gap}
-         alignItems={alignments[text(props.align)] ?? (horizontal ? "center" : "stretch")}
-         justifyContent={justifications[text(props.justify)]} flexWrap={props.wrap ? "wrap" : undefined}
+         alignItems={own(alignments, text(props.align)) ?? (horizontal ? "center" : "stretch")}
+         justifyContent={own(justifications, text(props.justify))} flexWrap={props.wrap ? "wrap" : undefined}
          alignSelf={crossStretch(flow)} flexGrow={flow === "cell" ? 1 : undefined} {...box}>
       <InFlow flow={horizontal ? "row" : "column"}>{children}</InFlow>
     </Box>
@@ -638,10 +667,10 @@ function TextElement({ props, clip: moving }: Rendered) {
   const lines = props.maxLines === undefined || props.maxLines === null ? undefined : number(props.maxLines, 1);
   const words = text(props.text);
   return (
-    <Reveal change={words} flexDirection="column" alignSelf={selfAlign[text(props.align)] ?? crossStretch(flow)}
+    <Reveal change={words} flexDirection="column" alignSelf={own(selfAlign, text(props.align)) ?? crossStretch(flow)}
             flexShrink={flow === "row" ? 1 : undefined} {...moving}>
-      <Text style={[props.mono ? styles.mono : styles.body]} color={color} size={textSizes[text(props.size)]}
-            weight={weights[text(props.weight)] ?? (display ? 700 : undefined)} maxLines={lines}
+      <Text style={[props.mono ? styles.mono : styles.body]} color={color} size={own(textSizes, text(props.size))}
+            weight={own(weights, text(props.weight)) ?? (display ? 700 : undefined)} maxLines={lines}
             align={words.length > 48 && lines !== 1 ? props.align as TextProps["align"] : undefined}>
         {words}
       </Text>
@@ -936,11 +965,19 @@ function chartHeight(value: unknown, fallback: number): number {
   return Math.min(240, Math.max(24, number(value, fallback)));
 }
 
+function safeColor(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed)) return trimmed;
+  if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i.test(trimmed)) return trimmed;
+  return undefined;
+}
+
 function BarChart({ props, box }: Rendered) {
   const styles = useStyles();
-  const data = (Array.isArray(props.data) ? props.data : []).map((datum) => {
+  const data = (Array.isArray(props.data) ? props.data : []).slice(0, 100).map((datum) => {
     const entry = (datum ?? {}) as Record<string, unknown>;
-    return { label: text(entry.label), value: number(entry.value, 0), color: typeof entry.color === "string" ? entry.color : undefined };
+    return { label: text(entry.label), value: number(entry.value, 0), color: safeColor(entry.color) };
   });
   const most = Math.max(...data.map((datum) => Math.abs(datum.value)), 0) || 1;
   const unit = props.unit ? ` ${text(props.unit)}` : "";
@@ -1039,27 +1076,91 @@ function Sparkline({ props, box }: Rendered) {
 }
 
 const imageFolder = join(process.env.XDG_RUNTIME_DIR || tmpdir(), "proscenium-genui-images");
+const MAX_IMAGE_BYTES = 20_000_000;
 
-/** SRC as a file the compositor can open: an absolute path as it is, an https URL fetched once. */
+function isSafeRemoteImageUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
+      host.endsWith(".internal")) {
+    return false;
+  }
+  const ip = isIP(host);
+  if (ip === 4) {
+    const [a, b] = host.split(".").map(Number);
+    if (a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) ||
+        (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168) ||
+        (a === 100 && b! >= 64 && b! <= 127)) {
+      return false;
+    }
+  } else if (ip === 6) {
+    if (host === "::1" || host === "::" || host.startsWith("fc") || host.startsWith("fd") ||
+        host.startsWith("fe80:") || host.startsWith("::ffff:")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readBounded(response: Response, limit: number): Promise<Uint8Array> {
+  const declared = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > limit) throw new Error("too large");
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      throw new Error("too large");
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+/** SRC as a file the compositor can open: cached local images or bounded https URLs (no SSRF/redirects). */
 function useImageFile(src: string): string | null {
-  const local = src.startsWith("/") ? src : null;
-  const [file, setFile] = useState<string | null>(local);
+  const safeLocal = src.startsWith("/") && resolve(src).startsWith(resolve(imageFolder) + "/") ? src : null;
+  const [file, setFile] = useState<string | null>(safeLocal);
   useEffect(() => {
-    if (local || !/^https:\/\//.test(src)) return;
+    if (safeLocal || !isSafeRemoteImageUrl(src)) return;
     const name = createHash("sha1").update(src).digest("hex") + (/\.(png|jpe?g|webp|gif|svg|avif)(\?|$)/i.exec(src)?.[0]?.replace(/\?$/, "") ?? "");
     const path = join(imageFolder, name);
     if (existsSync(path)) return void setFile(path);
     let live = true;
-    fetch(src, { signal: AbortSignal.timeout(15000) }).then(async (response) => {
+    fetch(src, { signal: AbortSignal.timeout(15000), redirect: "error" }).then(async (response) => {
       if (!response.ok) throw new Error(String(response.status));
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.length > 20_000_000) throw new Error("too large");
-      mkdirSync(imageFolder, { recursive: true });
-      writeFileSync(path, bytes);
+      const bytes = await readBounded(response, MAX_IMAGE_BYTES);
+      mkdirSync(imageFolder, { recursive: true, mode: 0o700 });
+      const tmp = join(imageFolder, `.${name}.${randomBytes(6).toString("hex")}.tmp`);
+      try {
+        writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx" });
+        renameSync(tmp, path);
+      } catch (error) {
+        rmSync(tmp, { force: true });
+        throw error;
+      }
       if (live) setFile(path);
     }).catch(() => {});
     return () => { live = false; };
-  }, [src]);
+  }, [src, safeLocal]);
   return file;
 }
 
@@ -1588,11 +1689,11 @@ function Countdown({ props, emit, name, store, text: moving }: Rendered) {
   useEffect(() => {
     if (remaining > 0 || end === null || store.get(`${path}/done`) === true) return;
     store.set(path, { ...clock, endsAt: until === null ? null : clock.endsAt, left: 0, done: true });
-    emit("done");
+    emit("done", false);
   });
   // The interface's own face, its digits one width each so the clock keeps still as it counts.
   return (
-    <Text markup font={font} size={countdownSizes[text(props.size)] ?? 30} weight={700}
+    <Text markup font={font} size={own(countdownSizes, text(props.size)) ?? 30} weight={700}
           color={remaining <= 0 && end !== null ? colors.danger : colors.ink} {...moving}>
       {`<span font_features="tnum">${clockFace(remaining)}</span>`}
     </Text>
